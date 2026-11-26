@@ -1385,25 +1385,24 @@ def get_scatter_data(data, app_data, style_data, processed=True):
                 scatter_dict['c'] = data.get_vector(app_data.c_field_type, app_data.c_field, norm=style_data.cscale)
 
     # set axes widgets
-    if (scatter_dict['x']['field'] is not None) and (scatter_dict['y']['field'] != ''):
-        if scatter_dict['x']['field'] not in data.processed.column_attributes:
-            style_data.initialize_axis_values(data,scatter_dict['x']['type'], scatter_dict['x']['field'])
-            style_data.set_axis_attributes(data,'x', scatter_dict['x']['field'])
+    # Each axis's limits/label/scale are re-applied from the field it is now
+    # showing. These calls used to pass `data` as an extra leading argument --
+    # a TypeError every time they ran -- and were reached only for a field
+    # with *no* column attributes, i.e. almost never, which is why the
+    # mismatch went unnoticed and why switching a scatter axis to a
+    # normalized field left the old limits in place.
+    for ax in ('x', 'y', 'z', 'c'):
+        field = scatter_dict[ax]['field']
+        if field is None or field == '':
+            continue
 
-    if (scatter_dict['y']['field'] is not None) and (scatter_dict['y']['field'] != ''):
-        if scatter_dict['y']['field'] not in data.processed.column_attributes:
-            style_data.initialize_axis_values(data,scatter_dict['y']['type'], scatter_dict['y']['field'])
-            style_data.set_axis_attributes('y', scatter_dict['y']['field'])
+        # On a heatmap or correlation plot the colour axis is a bin count or a
+        # coefficient, not a field, so its limits don't come from one (the
+        # Styling dock's limit callback makes the same exception).
+        if ax == 'c' and style_data.plot_type in ('heatmap', 'correlation'):
+            continue
 
-    if (scatter_dict['z']['field'] is not None) and (scatter_dict['z']['field'] != ''):
-        if scatter_dict['z']['field'] not in data.processed.column_attributes:
-            style_data.initialize_axis_values(data,scatter_dict['z']['type'], scatter_dict['z']['field'])
-            style_data.set_axis_attributes('z', scatter_dict['z']['field'])
-
-    if (scatter_dict['c']['field'] is not None) and (scatter_dict['c']['field'] != ''):
-        if scatter_dict['c']['field'] not in data.processed.column_attributes:
-            style_data.set_color_axis_widgets()
-            style_data.set_axis_attributes('c', scatter_dict['c']['field'])
+        style_data.set_axis_attributes(ax, field, scatter_dict[ax]['type'])
 
     return scatter_dict
 

@@ -65,8 +65,15 @@ def test_round_trip_save_load(tmp_path):
     assert project.manifest_path == Path(manifest)
     assert manifest.exists()
 
+    # A project is named after its file. Saving renames it, here from the
+    # "RM02 study" it was created with to the manifest's own name -- which
+    # is what keeps the window title honest, since nothing else ever set
+    # the name and an untitled project saved as "MyGarnets" used to stay
+    # "Untitled Project" (see tests/test_project_name_follows_file.py).
+    assert project.name == "RM02study"
+
     reloaded = load_project(manifest)
-    assert reloaded.name == "RM02 study"
+    assert reloaded.name == "RM02study"
     assert set(reloaded.samples) == {'RM02'}
 
     entry = reloaded.samples['RM02']

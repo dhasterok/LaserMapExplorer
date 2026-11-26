@@ -165,18 +165,32 @@ def test_cluster_field_map_through_the_ui_path_does_not_raise(clustered_window):
 
 
 def test_get_tree_items_creates_a_missing_branch(loaded_window):
+    """Branches live under the sample now, so this takes one -- but the
+    point is unchanged: a plot type nobody declared up front still gets a
+    branch instead of raising KeyError after the canvas was drawn."""
     window, _path = loaded_window
-    assert 'Stoichiometry' not in window.plot_tree.tree
+    window.app_data.sample_id = 'RM01'
+    window.change_sample()
+    tree = window.plot_tree
+    assert tree.type_branch('RM01', 'Stoichiometry') is None
 
-    branch = window.plot_tree.get_tree_items('Stoichiometry')
+    branch = tree.get_tree_items('Stoichiometry', 'RM01')
 
     assert branch is not None
-    assert window.plot_tree.tree['Stoichiometry'] is branch
+    assert tree.type_branch('RM01', 'Stoichiometry') is branch
     # idempotent -- a second call reuses it rather than duplicating
-    assert window.plot_tree.get_tree_items('Stoichiometry') is branch
+    assert tree.get_tree_items('Stoichiometry', 'RM01') is branch
 
 
-def test_prebuilt_branches_are_untouched(loaded_window):
+def test_a_sample_starts_with_only_what_applies_to_it(loaded_window):
+    """There are no prebuilt top-level branches any more: a sample gets
+    'Analyte' always, the others when they have something to hold."""
     window, _path = loaded_window
-    for name in ('Analyte', 'Ratio', 'Histogram', 'Correlation', 'Calculated'):
-        assert name in window.plot_tree.tree
+    window.app_data.sample_id = 'RM01'
+    window.change_sample()
+    sample_item = window.plot_tree.tree['RM01']
+    names = [sample_item.child(r).text() for r in range(sample_item.rowCount())]
+
+    assert 'Analyte' in names
+    for plot_type in ('Histogram', 'Correlation', 'Calculated'):
+        assert plot_type not in names

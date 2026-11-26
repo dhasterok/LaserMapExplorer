@@ -987,9 +987,69 @@ class ControlDock(CustomDockWidget):
         if ax == 'c' and hasattr(self.ui, 'style_dock'):
             self.ui.style_dock.set_style_widgets()
 
+        # A field type change changes the *units* of the axis -- most visibly
+        # switching between a field and its reference-normalized form -- so
+        # the limits have to be re-derived. This used to be left out
+        # altogether: only update_field touched limits, so changing just the
+        # type kept the old field's scaling.
+        self.apply_axis_attributes(ax)
+
         # update plot
         self.ui.schedule_update()
 
+
+    def apply_axis_attributes(self, ax, field=None, field_type=None):
+        """Re-applies an axis's limits, label and scale from the field it shows.
+
+        Shared by :meth:`update_field` and :meth:`update_field_type`, because
+        both change what an axis is showing. The limits come from
+        ``SampleObj.field_limits``, which is field-type aware: a normalized
+        field is drawn in units of the reference chemistry and so has none of
+        the limits stored on its column. Reading ``plot_min``/``plot_max``
+        directly -- as every caller here used to -- left a normalized field
+        map or scatter axis scaled for the unnormalized values, typically
+        orders of magnitude out, so the map rendered flat.
+
+        Parameters
+        ----------
+        ax : str
+            Axis, one of ``x``, ``y``, ``z``, ``c``.
+        field : str, optional
+            Field now on the axis. Defaults to the axis's current field.
+        field_type : str, optional
+            Field type now on the axis. Defaults to the axis's current type.
+        """
+        data = self.ui.app_data.current_data
+        if not data:
+            return
+
+        if field is None:
+            field = self.ui.app_data.get_field(ax)
+        if field in [None, '', 'none', 'None'] or field not in data.processed.columns:
+            return
+
+        if field_type is None:
+            field_type = self.ui.app_data.get_field_type(ax)
+
+        amin, amax = data.field_limits(field, field_type)
+        label = data.processed.get_attribute(field, 'label')
+        scale = data.processed.get_attribute(field, 'norm')
+
+        if ax == 'c':
+            if self.ui.style_data.plot_type in ['correlation']:
+                return
+            self.ui.style_data.clim = [amin, amax]
+            self.ui.style_data.clabel = label
+            # A cluster or ROI field is a set of category codes drawn with a
+            # discrete colormap, which set_style_widgets has just selected.
+            # Its column still carries a 'norm' of 'linear', so assigning it
+            # here would silently undo that.
+            if (field_type or '').lower() not in ('cluster', 'roi'):
+                self.ui.style_data.cscale = scale
+        else:
+            self.ui.style_data.set_axis_lim(ax, [amin, amax])
+            self.ui.style_data.set_axis_label(ax, label)
+            self.ui.style_data.set_axis_scale(ax, scale)
 
     def update_field(self, ax, field=None, user_action=False):
         """Used to update widgets associated with an axis after a field change to either the combobox or underlying data.
@@ -1062,14 +1122,7 @@ class ControlDock(CustomDockWidget):
                 self.ui.style_dock.set_color_axis_widgets()
 
             # update axes properties
-            if ax == 'c' and self.ui.style_data.plot_type not in ['correlation']:
-                self.ui.style_data.clim = [data.processed.get_attribute(field,'plot_min'), data.processed.get_attribute(field,'plot_max')]
-                self.ui.style_data.clabel = data.processed.get_attribute(field,'label')
-                self.ui.style_data.cscale = data.processed.get_attribute(field,'norm')
-            elif self.ui.style_data.plot_type not in []:
-                self.ui.style_data.set_axis_lim(ax, [data.processed.get_attribute(field,'plot_min'), data.processed.get_attribute(field,'plot_max')])
-                self.ui.style_data.set_axis_label(ax, data.processed.get_attribute(field,'label'))
-                self.ui.style_data.set_axis_scale(ax, data.processed.get_attribute(field,'norm'))
+            self.apply_axis_attributes(ax, field)
 
         else:
             self.ui.style_data.clabel = ''

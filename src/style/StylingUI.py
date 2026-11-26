@@ -1998,7 +1998,10 @@ class StylingDock(CustomDockWidget):
         
         field = self.ui.app_data.c_field
         if field in list(data.processed.column_attributes.keys()):
-            self.ui.style_data.clim = [data.processed.get_attribute(field,'plot_min'), data.processed.get_attribute(field,'plot_max')]
+            # field_limits, not the raw plot_min/plot_max attributes: a
+            # normalized field type is drawn in units of the reference
+            # chemistry and has no stored limits of its own.
+            self.ui.style_data.clim = list(data.field_limits(field, self.ui.app_data.c_field_type))
             self.ui.style_data.clabel = self.ui.style_data.toggle_mineral_prefix([data.processed.get_attribute(field,'label')])[0]
         # else:
         #     self.ui.style_data.clim = style.clim
@@ -2151,18 +2154,27 @@ class StylingDock(CustomDockWidget):
         if not field:
             # change label in dictionary
             field = self.ui.control_dock.get_axis_field(ax)
-        if bound:
-            if plot_type == 'histogram' and ax == 'y':
-                data.processed.set_attribute(field,'p_max', new_value)
-                
+
+        # A normalized field type shares its column with the unnormalized one
+        # but is drawn in different units, so its edited limits must not be
+        # written to that column's plot_min/plot_max -- doing so would rescale
+        # the unnormalized field by the reference value. They live in the
+        # per-plot-type style dictionary below instead, and field_limits
+        # re-derives the auto values when the axis next changes.
+        field_type = self.ui.app_data.get_field_type(ax)
+        store_on_column = not (field_type and 'normalized' in field_type)
+
+        if store_on_column:
+            if bound:
+                if plot_type == 'histogram' and ax == 'y':
+                    data.processed.set_attribute(field,'p_max', new_value)
+                else:
+                    data.processed.set_attribute(field,'plot_max', new_value)
             else:
-                data.processed.set_attribute(field,'plot_max', new_value)
-                
-        else:
-            if plot_type == 'histogram' and ax == 'y':
-                data.processed.set_attribute(field,'p_min', new_value)
-            else:
-                data.processed.set_attribute(field,'plot_min', new_value)
+                if plot_type == 'histogram' and ax == 'y':
+                    data.processed.set_attribute(field,'p_min', new_value)
+                else:
+                    data.processed.set_attribute(field,'plot_min', new_value)
 
         if ax == 'c':
             self.ui.style_data.style_dict[plot_type][f'{ax.upper()}Lim'][bound] = new_value
@@ -2207,12 +2219,23 @@ class StylingDock(CustomDockWidget):
         if new_value == 'log' and field:
             lower = styles[lim_key][0]
             if lower is None or lower <= 0:
-                positive = data.processed[field][data.processed[field] > 0]
-                new_lower = positive.min() if not positive.empty else 1e-6
+                # positive_minimum, not the raw column: on a normalized field
+                # type the plotted values are the column divided by a
+                # reference value, so the column's own smallest positive
+                # value is not a bound that appears on the axis.
+                field_type = self.ui.app_data.get_field_type(ax)
+                new_lower = data.positive_minimum(field, field_type)
+                if new_lower is None:
+                    new_lower = 1e-6
 
                 styles[lim_key][0] = new_lower
-                min_attr = 'p_min' if (plot_type == 'histogram' and ax == 'y') else 'plot_min'
-                data.processed.set_attribute(field, min_attr, new_lower)
+                # Only an unnormalized field has stored limits to write back
+                # to; a normalized one's are derived on demand by
+                # field_limits, and writing there would corrupt the
+                # unnormalized pair that the same column holds.
+                if not (field_type and 'normalized' in field_type):
+                    min_attr = 'p_min' if (plot_type == 'histogram' and ax == 'y') else 'plot_min'
+                    data.processed.set_attribute(field, min_attr, new_lower)
 
                 self.axis_widget_dict[ax]['lbound'].value = new_lower
 
@@ -2226,11 +2249,12 @@ class StylingDock(CustomDockWidget):
         field = self.ui.control_dock.comboBoxFieldC.currentText()
         if field == '':
             return
-        
+
         # Update color axis bounds and scale
         if data:
-            self.caxes.lineEditCLB.value = data.processed.get_attribute(field,'plot_min')
-            self.caxes.lineEditCUB.value = data.processed.get_attribute(field,'plot_max')
+            cmin, cmax = data.field_limits(field, self.ui.app_data.c_field_type)
+            self.caxes.lineEditCLB.value = cmin
+            self.caxes.lineEditCUB.value = cmax
             self.caxes.comboBoxCScale.setCurrentText(data.processed.get_attribute(field,'norm'))
             
             # Update color axis label

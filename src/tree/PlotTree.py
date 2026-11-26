@@ -31,13 +31,21 @@ class PlotTreeView(CustomTreeView):
         if item is None:
             return
 
-        # only individual plot leaves (tree/sample/field, 3 levels deep) can be dragged
+        # only individual plot leaves (sample/type/field, 3 levels deep) can be dragged
         path = self.get_item_path(item)
         if len(path) != 3:
             return
 
+        # The payload stays (type, sample, leaf) -- the order
+        # `CanvasWidget.drop_plot_on_multiview` takes its arguments in --
+        # even though the tree now nests the other way round.
+        sample_id, branch_name, leaf = path
+
         mime_data = QMimeData()
-        mime_data.setData(PLOT_TREE_MIME_TYPE, "\x1f".join(path).encode("utf-8"))
+        mime_data.setData(
+            PLOT_TREE_MIME_TYPE,
+            "\x1f".join([branch_name, sample_id, leaf]).encode("utf-8"),
+        )
 
         drag = QDrag(self)
         drag.setMimeData(mime_data)
@@ -154,27 +162,30 @@ class PlotTree(CustomDockWidget):
         self.action_remove_plot.triggered.connect(lambda: log("PlotTree.actionRemovePlot", prefix="UI"))
         self.action_remove_all.triggered.connect(lambda: log("PlotTree.actionRemoveAllPlots", prefix="UI"))
 
+    #: Data branches, in the order they appear under a sample. Only
+    #: 'Analyte' is created with the sample -- every sample has analytes.
+    #: The rest appear when there is something to put in them: the
+    #: normalized branches when the reference chemistry can normalize
+    #: something, the ratio branches once ratios exist. Plot branches
+    #: ('Histogram', 'Cluster', ...) are created by `get_tree_items` when a
+    #: plot of that type is first saved.
+    _DATA_BRANCH_ORDER = ['Analyte', 'Analyte (normalized)', 'Ratio', 'Ratio (normalized)']
+
     def initialize_tree(self):
-        """Initialize ``self.treeView`` with the top level items."""        
+        """Initialize ``self.treeView``.
+
+        The tree is rooted on samples: a sample is a top-level branch and
+        everything belonging to it -- its fields by type, and the plots
+        made from it -- hangs underneath. Nothing is created here, because
+        nothing exists until a sample is loaded.
+        """
         # create tree
         treeView = self.treeView
         # hide the header row
         treeView.setHeaderHidden(True)
 
-        # Top level branches
+        #: ``{sample_id: QStandardItem}`` -- the top-level sample branches.
         self.tree = {}
-        self.tree['Analyte'] = treeView.add_branch(treeView.root_node, 'Analyte')
-        self.tree['Analyte (normalized)'] = treeView.add_branch(treeView.root_node, 'Analyte (normalized)')
-        self.tree['Ratio'] = treeView.add_branch(treeView.root_node, 'Ratio')
-        self.tree['Ratio (normalized)'] = treeView.add_branch(treeView.root_node, 'Ratio (normalized)')
-        self.tree['Histogram'] = treeView.add_branch(treeView.root_node, 'Histogram')
-        self.tree['Correlation'] = treeView.add_branch(treeView.root_node, 'Correlation')
-        self.tree['Geochemistry'] = treeView.add_branch(treeView.root_node, 'Geochemistry')
-        self.tree['Multidimensional Analysis'] = treeView.add_branch(treeView.root_node, 'Multidimensional Analysis')
-        self.tree['Calculated'] = treeView.add_branch(treeView.root_node, 'Calculated')
-
-        # Set the model to the view and expand the tree
-        treeView.expandAll()
 
         # Connect double-click event
         #self.treeView.doubleClicked.connect(treeView.on_double_click)
@@ -211,7 +222,9 @@ class PlotTree(CustomDockWidget):
         if len(path) != 3:
             return
 
-        branch_name, sample_id, field = path
+        # sample first now, then the field type -- the tree is rooted on
+        # the sample (see initialize_tree).
+        sample_id, branch_name, field = path
         attr = self._CHECKABLE_BRANCH_ATTR.get(branch_name)
         if attr is None:
             return
@@ -221,6 +234,88 @@ class PlotTree(CustomDockWidget):
             return
 
         data.processed.set_attribute(field, attr, item.checkState() == Qt.CheckState.Checked)
+
+    # ------------------------------------------------------------------
+    # Finding a place in the tree
+    # ------------------------------------------------------------------
+
+    def sample_branch(self, sample_id, create=False):
+        """The top-level branch for `sample_id`.
+
+        Parameters
+        ----------
+        sample_id : str
+        create : bool, optional
+            Create the branch if it isn't there yet.
+
+        Returns
+        -------
+        QStandardItem or None
+        """
+        if not sample_id:
+            return None
+        item = self.tree.get(sample_id)
+        if item is None and create:
+            item = self.treeView.add_branch(self.treeView.root_node, sample_id)
+            self.tree[sample_id] = item
+        return item
+
+    def type_branch(self, sample_id, name, create=False):
+        """The `name` sub-branch under `sample_id`'s branch.
+
+        Every branch below a sample is created on demand -- the data
+        branches as the sample gains ratios or becomes normalizable, the
+        plot branches as plots are saved. Data branches are kept in
+        `_DATA_BRANCH_ORDER`, ahead of any plot branches, so a sample's
+        fields don't end up interleaved with its plots.
+
+        Parameters
+        ----------
+        sample_id : str
+        name : str
+            A field type ('Analyte', 'Ratio (normalized)', ...) or a plot
+            type ('Histogram', 'Cluster', ...).
+        create : bool, optional
+            Create the branch (and the sample's, if needed) if absent.
+
+        Returns
+        -------
+        QStandardItem or None
+        """
+        sample_item = self.sample_branch(sample_id, create=create)
+        if sample_item is None:
+            return None
+
+        item = self.treeView.branch_exists(sample_item, name)
+        if item is not None or not create:
+            return item
+
+        item = self.treeView.add_branch(sample_item, name)
+        if name in self._DATA_BRANCH_ORDER:
+            # add_branch appends, so move it in among the data branches,
+            # which would otherwise sit in whatever order they happened to
+            # be needed.
+            preceding = self._DATA_BRANCH_ORDER[:self._DATA_BRANCH_ORDER.index(name)]
+            target = sum(1 for existing in preceding
+                         if self.treeView.branch_exists(sample_item, existing) is not None)
+            if target != item.row():
+                sample_item.insertRow(target, sample_item.takeRow(item.row()))
+                item = self.treeView.branch_exists(sample_item, name)
+        return item
+
+    def iter_leaves(self):
+        """Every leaf in the tree, with where it sits.
+
+        Yields
+        ------
+        tuple
+            ``(sample_id, branch_name, leaf_item)``.
+        """
+        for sample_id, sample_item in self.tree.items():
+            for branch_row in range(sample_item.rowCount()):
+                branch_item = sample_item.child(branch_row)
+                for leaf_row in range(branch_item.rowCount()):
+                    yield sample_id, branch_item.text(), branch_item.child(leaf_row)
 
     def expand_branch(self, item):
         """Expands a newly created branch (and its parent) so its leaves are visible.
@@ -247,12 +342,15 @@ class PlotTree(CustomDockWidget):
             return
 
         path = self.treeView.get_item_path(item)
-        # path == [branch] for a top-level data branch, [branch, sample_id] for
-        # one of its sample sub-branches -- anything deeper is a leaf, ignore.
-        if len(path) not in (1, 2) or path[0] not in self._CHECKABLE_BRANCH_ATTR:
+        # path == [sample_id] for a sample branch (applies across all of
+        # its data branches), [sample_id, branch] for one data branch --
+        # anything deeper is a leaf, ignore.
+        if len(path) == 2 and path[1] in self._CHECKABLE_BRANCH_ATTR:
+            label_suffix = f' ({path[1]})'
+        elif len(path) == 1 and path[0] in self.tree:
+            label_suffix = f' ({path[0]})'
+        else:
             return
-
-        label_suffix = f' ({item.text()})' if len(path) == 2 else ''
         menu = QMenu(self.treeView)
         action_all = QAction(f'Select All{label_suffix}', self.treeView)
         action_none = QAction(f'Select None{label_suffix}', self.treeView)
@@ -266,24 +364,29 @@ class PlotTree(CustomDockWidget):
         """Bulk-sets check state (and the underlying attribute) for every
         checkable leaf under `item`.
 
-        `item` may be a top-level data branch (applies across all its sample
-        sub-branches) or a single sample's sub-branch (applies to that sample
-        only).
+        `item` may be a sample branch (applies across each of that sample's
+        data branches) or a single data branch (that branch only).
         """
-        branch_name = self.treeView.get_item_path(item)[0]
-        attr = self._CHECKABLE_BRANCH_ATTR.get(branch_name)
-        if attr is None:
-            return
+        path = self.treeView.get_item_path(item)
+        sample_id = path[0]
+        if len(path) == 1:
+            # A sample branch: apply across each of its data branches, each
+            # of which writes its own attribute.
+            branches = [(name, self.type_branch(sample_id, name))
+                        for name in self._DATA_BRANCH_ORDER]
+        else:
+            branches = [(path[1], item)]
 
-        top_level = item.parent() is None
-        sample_branches = [item.child(r) for r in range(item.rowCount())] if top_level else [item]
+        data = self.ui.app_data.data.get(sample_id)
 
         self._suppress_item_changed = True
         try:
-            for sample_branch in sample_branches:
-                data = self.ui.app_data.data.get(sample_branch.text())
-                for leaf_row in range(sample_branch.rowCount()):
-                    leaf = sample_branch.child(leaf_row)
+            for branch_name, branch in branches:
+                attr = self._CHECKABLE_BRANCH_ATTR.get(branch_name)
+                if attr is None or branch is None:
+                    continue
+                for leaf_row in range(branch.rowCount()):
+                    leaf = branch.child(leaf_row)
                     if not leaf.isCheckable() or not leaf.isEnabled():
                         continue
                     leaf.setCheckState(check_state)
@@ -293,32 +396,28 @@ class PlotTree(CustomDockWidget):
             self._suppress_item_changed = False
 
     def remove_sample(self, sample_id):
-        """Drop every branch belonging to `sample_id` from the tree.
+        """Drop `sample_id` and everything under it from the tree.
 
-        `add_sample` returns early when the sample already has a branch, so
-        a sample re-read from a changed file would otherwise keep the field
-        list it had before -- wrong the moment the new file has different
-        analytes. Removing the branches first makes the next `add_sample`
-        rebuild them.
+        One branch now holds the whole sample -- its fields by type and
+        every plot made from it -- so removing it is a single row removal
+        rather than a sweep through a branch per type.
 
         Parameters
         ----------
         sample_id : str
         """
-        if not sample_id:
-            return
-        for branch in self.tree.values():
-            item = self.treeView.branch_exists(branch, sample_id)
-            if item is not None:
-                branch.removeRow(item.row())
+        item = self.tree.pop(sample_id, None)
+        if item is not None:
+            self.treeView.root_node.removeRow(item.row())
 
     def add_sample(self, sample_id):
-        """Create plot selector tree
+        """Add `sample_id` to the plot selector, with its analyte leaves.
 
-        Initializes ``MainWindow.treeView``.  The ``tree`` is intialized for each of the plot groups.
-        ``Analyte`` its normalized counterpart are initialized with the full list of analytes.  Table
-        data are stored in ``MainWindow.treeModel``.
-        
+        The sample becomes a top-level branch. Only 'Analyte' is created
+        here: every sample has analytes, while the normalized branches
+        depend on the reference chemistry and the ratio branches on ratios
+        existing, so `update_tree` creates those if and when they apply.
+
         Parameters
         ----------
         sample_id : str
@@ -327,68 +426,23 @@ class PlotTree(CustomDockWidget):
         if not sample_id:
             return
 
-        # assign the two objects needed from self.ui
         data = self.ui.app_data.data[sample_id].processed
         treeView = self.treeView
 
-        # add sample_id to analyte branch
-        analyte_branch = treeView.branch_exists(self.tree['Analyte'], sample_id)
-        if not analyte_branch:
-            analyte_branch = treeView.add_branch(self.tree['Analyte'], sample_id)
-            self.expand_branch(analyte_branch)
-        else:
-            return
-
-        # add sample_id to analyte (normalized) branch
-        norm_analyte_branch = treeView.branch_exists(self.tree['Analyte (normalized)'], sample_id)
-        if not norm_analyte_branch:
-            norm_analyte_branch = treeView.add_branch(self.tree['Analyte (normalized)'], sample_id)
-            self.expand_branch(norm_analyte_branch)
-        else:
-            return
+        analyte_branch = self.type_branch(sample_id, 'Analyte', create=True)
 
         # suppress itemChanged while bulk-creating leaves so initial check-state
         # doesn't get written back into column_attributes as a user toggle
         self._suppress_item_changed = True
         try:
-            # add leaves for analytes
-            for analyte in data.match_attribute('data_type','Analyte'):
-                leaf = treeView.find_leaf(analyte_branch, analyte)
-                if not leaf:
-                    treeView.add_leaf(analyte_branch, analyte, checkable=True, checked=bool(data.get_attribute(analyte, 'use')))
-
-                leaf = treeView.find_leaf(norm_analyte_branch, analyte)
-                if not leaf:
-                    treeView.add_leaf(norm_analyte_branch, analyte, checkable=True, checked=bool(data.get_attribute(analyte, 'use_normalized')))
-
-            if not data.match_attribute('data_type','Ratio'):
-                return
-
-            # add sample_id to ratio branch
-            ratio_branch = treeView.branch_exists(self.tree['Ratio'], sample_id)
-            if not ratio_branch:
-                ratio_branch = treeView.add_branch(self.tree['Ratio'], sample_id)
-                self.expand_branch(ratio_branch)
-            else:
-                return
-
-            # add sample_id to ratio (normalized) branch
-            norm_ratio_branch = treeView.branch_exists(self.tree['Ratio (normalized)'], sample_id)
-            if not norm_ratio_branch:
-                norm_ratio_branch = treeView.add_branch(self.tree['Ratio (normalized)'], sample_id)
-                self.expand_branch(norm_ratio_branch)
-            else:
-                return
-
-            # add leaves for ratios
-            for ratio in data.match_attribute('data_type','Ratio'):
-                leaf = treeView.find_leaf(ratio_branch, ratio)
-                if not leaf:
-                    treeView.add_leaf(ratio_branch, ratio, checkable=True, checked=bool(data.get_attribute(ratio, 'use')))
-
-                leaf = treeView.find_leaf(norm_ratio_branch, ratio)
-                if not leaf:
-                    treeView.add_leaf(norm_ratio_branch, ratio, checkable=True, checked=bool(data.get_attribute(ratio, 'use_normalized')))
+            # Missing leaves are added whether or not the branch already
+            # existed. This used to `return` as soon as it found a branch,
+            # so a sample whose branch existed but whose leaves did not --
+            # after a partial build, or a reload -- stayed empty.
+            for analyte in data.match_attribute('data_type', 'Analyte'):
+                if not treeView.find_leaf(analyte_branch, analyte):
+                    treeView.add_leaf(analyte_branch, analyte, checkable=True,
+                                      checked=bool(data.get_attribute(analyte, 'use')))
         finally:
             self._suppress_item_changed = False
 
@@ -398,12 +452,9 @@ class PlotTree(CustomDockWidget):
         sample_id = self.ui.app_data.sample_id
         treeView = self.treeView
 
-        calculated_branch = treeView.branch_exists(self.tree['Calculated'], sample_id)
-        if not calculated_branch:
-            sample_branch = treeView.add_branch(self.tree['Calculated'], sample_id)
-            self.expand_branch(sample_branch)
-        else:
-            sample_branch = calculated_branch
+        sample_branch = self.type_branch(sample_id, 'Calculated', create=True)
+        if sample_branch is None:
+            return
 
         leaf = treeView.find_leaf(sample_branch, new_field)
         if not leaf:
@@ -426,13 +477,14 @@ class PlotTree(CustomDockWidget):
         # Reorder tree items according to the new analyte list
         # Sort the tree branches associated with analytes
         for sample_id in self.ui.app_data.sample_list:
-            sample_branch = treeView.find_leaf(self.tree['Analyte'], sample_id)
-            if sample_branch:
-                treeView.sort_branch(sample_branch, sorted_analyte_list)
-
-            norm_sample_branch = treeView.find_leaf(self.tree['Analyte (normalized)'], sample_id)
-            if sample_branch:
-                treeView.sort_branch(norm_sample_branch, sorted_analyte_list)
+            for branch_name in ('Analyte', 'Analyte (normalized)'):
+                # Each branch is tested on its own. The normalized one used
+                # to be sorted whenever the *unnormalized* one existed,
+                # which passed None to sort_branch for any sample that had
+                # no normalized branch.
+                branch = self.type_branch(sample_id, branch_name)
+                if branch is not None:
+                    treeView.sort_branch(branch, sorted_analyte_list)
 
         # Sort the tree branches associated with ratios
         # maybe later
@@ -632,7 +684,9 @@ class PlotTree(CustomDockWidget):
             # No tree_key means this is a persistent leaf item for quick map creation
             self.plot_info = None
 
-        tree = tree_index.parent().parent().data()
+        # The field type is the leaf's immediate parent now; the sample is
+        # the grandparent.
+        tree = tree_index.parent().data()
         leaf = tree_index.data()
 
         # Set main UI plot_info for compatibility with other components
@@ -710,25 +764,44 @@ class PlotTree(CustomDockWidget):
         self._suppress_item_changed = True
         try:
             # Un-highlight all leaf in the trees
-            self.unhighlight_tree(self.tree['Ratio'])
-            self.unhighlight_tree(self.tree['Analyte'])
+            for branch_name in ('Ratio', 'Analyte'):
+                branch = self.type_branch(sample_id, branch_name)
+                if branch is not None:
+                    self.unhighlight_branch(branch)
+
+            # The normalized branches exist only where the reference
+            # chemistry can actually normalize something: an empty
+            # 'Analyte (normalized)' branch, or one whose every leaf is
+            # disabled, is just noise. This is the same test the per-ratio
+            # check below has always used, applied per element.
+            def normalizable(field):
+                return all(
+                    ref_chem.get(re.sub(r'\d', '', part).lower(), 0) > 0
+                    for part in field.split(' / ')
+                )
+
+            if any(normalizable(a) for a in analytes):
+                norm_analyte_branch = self.type_branch(
+                    sample_id, 'Analyte (normalized)', create=True)
+                for analyte in analytes:
+                    if not treeView.find_leaf(norm_analyte_branch, analyte):
+                        treeView.add_leaf(
+                            norm_analyte_branch, analyte, checkable=True,
+                            checked=bool(data.processed.get_attribute(analyte, 'use_normalized')))
+            else:
+                norm_analyte_branch = self.type_branch(sample_id, 'Analyte (normalized)')
 
             for analyte in analytes + ratios:
                 norm = data.processed.get_attribute(analyte,'norm')
                 if '/' in analyte:
-                    analyte_1, analyte_2 = analyte.split(' / ')
-
-                    # find sample_id (branch) in ratio (tree), if it does not exist, create it
-                    sample_branch = treeView.branch_exists(self.tree['Ratio'],sample_id)
-                    if not sample_branch:
-                        sample_branch = self.treeView.add_branch(self.tree['Ratio'], sample_id)
-                        self.expand_branch(sample_branch)
-
-                    # find sample_id (branch) in ratio normalized (tree), if it does not exist, create it
-                    sample_branch_norm = treeView.branch_exists(self.tree['Ratio (normalized)'], sample_id)
-                    if not sample_branch_norm:
-                        sample_branch_norm = self.treeView.add_branch(self.tree['Ratio (normalized)'], sample_id)
-                        self.expand_branch(sample_branch_norm)
+                    # The ratio branch appears with the first ratio -- a
+                    # sample with none shows neither. The normalized one
+                    # needs a reference value for both elements, the same
+                    # condition that decides the leaf's own state below.
+                    sample_branch = self.type_branch(sample_id, 'Ratio', create=True)
+                    ratio_flag = normalizable(analyte)
+                    sample_branch_norm = self.type_branch(
+                        sample_id, 'Ratio (normalized)', create=ratio_flag)
 
                     # check if ratio (leaf) exists in sample_id (branch) and create if necessesary
                     leaf_item = treeView.find_leaf(sample_branch, analyte)
@@ -737,26 +810,26 @@ class PlotTree(CustomDockWidget):
                         leaf_item = treeView.add_leaf(sample_branch, analyte, checkable=True,
                             checked=bool(data.processed.get_attribute(analyte, 'use')))
 
+                    leaf_item.setCheckState(Qt.CheckState.Checked if data.processed.get_attribute(analyte, 'use') else Qt.CheckState.Unchecked)
+
+                    # The normalized branch only exists where some ratio can
+                    # be normalized, so there may be no counterpart leaf to
+                    # keep in step.
+                    if sample_branch_norm is None:
+                        data.processed.set_attribute(analyte, 'use_normalized', False)
+                        if norm_update:
+                            data.update_norm(norm, analyte)
+                        continue
+
+                    leaf_item_norm = treeView.find_leaf(sample_branch_norm, analyte)
+                    if not leaf_item_norm:
                         # add ratio normalized (leaf) item to sample_id (branch)
                         leaf_item_norm = treeView.add_leaf(sample_branch_norm, analyte, checkable=True,
                             checked=bool(data.processed.get_attribute(analyte, 'use_normalized')))
                     else:
-                        leaf_item_norm = treeView.find_leaf(sample_branch_norm, analyte)
-                        # keep checkbox state in sync in case 'use'/'use_normalized'
+                        # keep checkbox state in sync in case 'use_normalized'
                         # changed elsewhere (e.g. InfoViewer) since the tree was built
-                        leaf_item.setCheckState(Qt.CheckState.Checked if data.processed.get_attribute(analyte, 'use') else Qt.CheckState.Unchecked)
                         leaf_item_norm.setCheckState(Qt.CheckState.Checked if data.processed.get_attribute(analyte, 'use_normalized') else Qt.CheckState.Unchecked)
-
-                    # check if ratio can be normalized (note: normalization is not handled here)
-                    # .get(..., 0) treats an element missing from the reference table the same
-                    # as a non-positive reference value below -- both mean "can't normalize",
-                    # rather than crashing the whole tree update on one unnormalizable ratio.
-                    refval_1 = ref_chem.get(re.sub(r'\d', '', analyte_1).lower(), 0)
-                    refval_2 = ref_chem.get(re.sub(r'\d', '', analyte_2).lower(), 0)
-                    ratio_flag = False
-                    if (refval_1 > 0) and (refval_2 > 0):
-                        ratio_flag = True
-                    #print([analyte, refval_1, refval_2, ratio_flag])
 
                     # if normalization cannot be done, make text italic and disable item
                     leaf_item_norm.setEnabled(ratio_flag)
@@ -769,12 +842,28 @@ class PlotTree(CustomDockWidget):
 
                 else: #single analyte
 
-                    analyte_branch = treeView.find_leaf(self.tree['Analyte'], sample_id)
-                    norm_analyte_branch = treeView.find_leaf(self.tree['Analyte (normalized)'], sample_id)
-                    leaf_item = treeView.find_leaf(analyte_branch, analyte)
-                    leaf_item_norm = treeView.find_leaf(norm_analyte_branch, analyte)
+                    analyte_branch = self.type_branch(sample_id, 'Analyte')
+                    leaf_item = treeView.find_leaf(analyte_branch, analyte) if analyte_branch else None
+                    leaf_item_norm = (treeView.find_leaf(norm_analyte_branch, analyte)
+                                      if norm_analyte_branch else None)
+                    if leaf_item is None:
+                        continue
 
                     leaf_item.setBackground(QBrush(QColor(hexcolor)))
+
+                    # An analyte with no reference value cannot be
+                    # normalized; say so the way the ratio branch always
+                    # has, rather than offering a checkbox that does
+                    # nothing.
+                    if leaf_item_norm is not None:
+                        can_norm = normalizable(analyte)
+                        leaf_item_norm.setEnabled(can_norm)
+                        font = leaf_item_norm.font()
+                        font.setItalic(not can_norm)
+                        leaf_item_norm.setFont(font)
+                        if not can_norm:
+                            leaf_item_norm.setCheckState(Qt.CheckState.Unchecked)
+                            data.processed.set_attribute(analyte, 'use_normalized', False)
 
                     # keep checkbox state in sync in case 'use'/'use_normalized'
                     # changed elsewhere (e.g. InfoViewer) since the tree was built
@@ -806,60 +895,48 @@ class PlotTree(CustomDockWidget):
         if tree == 'Calculated':
             tree = 'Calculated Map'
 
-        tree_items = self.get_tree_items(tree)
-        
+        # Creates the sample's branch and the type branch under it if this
+        # is the sample's first plot of this type.
+        branch_item = self.get_tree_items(tree, sample_id)
+
         # Register plot in registry first
         plot_id = self.plot_registry.register_plot(plot_info)
-        
-        # Create tree key for this location
+
+        # Create tree key for this location. Still (type, sample, leaf):
+        # the key identifies the plot, not its position in the view, so
+        # re-rooting the tree on the sample does not change it.
         tree_key = f"{tree}:{sample_id}:{leaf}"
-        
+
         # Link tree key to plot ID
         self.plot_registry.link_to_tree(tree_key, plot_id)
-        
+
         #check if leaf is in tree
         item,check = self.find_leaf(tree=tree, branch=sample_id, leaf=leaf)
-        # sample id item and plot item both dont exist
-        if item is None and check is None:
-            # create new branch for sample id
-            sample_id_item = StandardItem(sample_id, 11)
-
+        # the branch exists either way now -- get_tree_items just made it --
+        # so this is only ever "leaf missing" or "leaf already there".
+        if not check:
             # create new leaf item
             plot_item = StandardItem(leaf)
 
             # store tree key instead of full plot_info
             plot_item.setData(tree_key, role=Qt.ItemDataRole.UserRole)
 
-            sample_id_item.appendRow(plot_item)
-            tree_items.appendRow(sample_id_item)
-            
-            # Store references
-            # self.item_refs[(tree, sample_id)] = sample_id_item
-            # self.item_refs[(tree, sample_id, leaf)] = plot_item
-            
-        # sample id item exists plot item doesnt exist
-        elif item is not None and not check:
-            # create new leaf item
-            plot_item = StandardItem(leaf)
+            branch_item.appendRow(plot_item)
 
-            # store tree key instead of full plot_info
-            plot_item.setData(tree_key, role=Qt.ItemDataRole.UserRole)
-
-            #item is sample id item (branch)
-            item.appendRow(plot_item)
-
-        # sample id item exists and plot item exists
-        elif item is not None and check: 
-            # Update existing item with tree key
+        else:
+            # the leaf is already there -- point it at this plot
             item.setData(tree_key, role=Qt.ItemDataRole.UserRole)
  
-    def unhighlight_tree(self, tree):
-        """Reset the highlight of all items in the tree.
-        
+    def unhighlight_branch(self, branch):
+        """Reset the highlight of every leaf under `branch`.
+
         Parameters
         ----------
-        tree : str
-            Highest level of tree with branches to unhighlight
+        branch : QStandardItem
+            A sample's data branch, whose children are its leaves. Named
+            for what it takes: it was called ``unhighlight_tree`` and
+            documented as taking a type name, but every caller passed an
+            item, and the extra level it walked no longer exists.
         """
         #bgcolor = tree.background().color()
         if darkdetect.isDark():
@@ -867,42 +944,38 @@ class PlotTree(CustomDockWidget):
         else:
             bgcolor = '#ffffff'
 
-        for i in range(tree.rowCount()):
-            branch_item = tree.child(i)
-            # branch_item.setBackground(QBrush(QColor(bgcolor)))  # white or any default background color
-            for j in range(branch_item.rowCount()):
-                leaf_item = branch_item.child(j)
-                leaf_item.setBackground(QBrush(QColor(bgcolor)))  # white or any default background color
+        for i in range(branch.rowCount()):
+            branch.child(i).setBackground(QBrush(QColor(bgcolor)))  # white or any default background color
 
-    def get_tree_items(self, tree):
-        """Returns items associated with the specified tree, creating it if new
+    def get_tree_items(self, tree, sample_id):
+        """The `tree` branch under `sample_id`, creating it if new.
 
         Parameters
         ----------
         tree : str
-            Name of tree in ``MainWindow.treeView``
+            Field or plot type, i.e. ``plot_info['tree']``.
+        sample_id : str
 
         Returns
         -------
         Qt.AbstractModelItem
-            The set of items under *tree*
+            The set of items under *tree* for that sample
 
         Notes
         -----
         The branch is added on demand rather than looked up in a fixed list.
         ``add_tree_item`` passes ``plot_info['tree']``, which is the plot's
-        field type, and the branches built in ``__init__`` never covered every
-        type a field map accepts as its colour field (see
-        ``PlotAxisSettings``' ``cfield_type`` for 'field map'): 'Stoichiometry'
-        has no branch -- nor does 'Cluster', 'ROI', 'Special', or the
-        'Calculated Map' that ``add_tree_item`` remaps 'Calculated' to. Each
-        was a ``KeyError`` that fired *after* the canvas was drawn, so the map
-        appeared but never entered the tree and so could not be recalled.
+        field type, and no fixed list ever covered every type a field map
+        accepts as its colour field (see ``PlotAxisSettings``'
+        ``cfield_type`` for 'field map'): 'Stoichiometry' had no branch --
+        nor did 'Cluster', 'ROI', 'Special', or the 'Calculated Map' that
+        ``add_tree_item`` remaps 'Calculated' to. Each was a ``KeyError``
+        that fired *after* the canvas was drawn, so the map appeared but
+        never entered the tree and so could not be recalled.
         """
-        if tree not in self.tree:
-            log(f"adding plot tree branch '{tree}'", prefix="Tree")
-            self.tree[tree] = self.treeView.add_branch(self.treeView.root_node, tree)
-        return self.tree[tree]
+        if self.type_branch(sample_id, tree) is None:
+            log(f"adding plot tree branch '{sample_id}/{tree}'", prefix="Tree")
+        return self.type_branch(sample_id, tree, create=True)
 
     def find_leaf(self, tree, branch, leaf):
         """Get a branch or leaf item from treeView
@@ -921,20 +994,18 @@ class PlotTree(CustomDockWidget):
         tuple
             (item, flag), item is a branch (``flag==False``) or leaf (``flag==True``), if item neither return is ``(None, None)``.
         """
-        #print('find_leaf')
-        #print(f'{tree} : {branch} : {leaf}')
-        tree_items = self.get_tree_items(tree)
+        # The argument order is unchanged -- (type, sample, leaf) -- so
+        # callers outside this file are unaffected; only the traversal is
+        # inverted, the sample now being the outer level.
+        branch_item = self.type_branch(branch, tree)
 
         #Returns leaf_item & True if leaf exists, else returns branch_item, False
-        if tree_items:
-            for index in range(tree_items.rowCount()):
-                branch_item = tree_items.child(index)
-                if branch_item.text() == branch:
-                    for index in range(branch_item.rowCount()):
-                        leaf_item = branch_item.child(index)
-                        if leaf_item.text() == leaf:
-                            return (leaf_item, True)
-                    return (branch_item,False)
+        if branch_item is not None:
+            for index in range(branch_item.rowCount()):
+                leaf_item = branch_item.child(index)
+                if leaf_item.text() == leaf:
+                    return (leaf_item, True)
+            return (branch_item, False)
         return (None,None)
 
     def clear_tree_data(self, tree):
@@ -945,18 +1016,21 @@ class PlotTree(CustomDockWidget):
         tree : str
             Name of tree in ``MainWindow.treeView``
         """
-        tree_items = self.get_tree_items(tree)
-
         def clear_item_data(item):
             """Recursively clear data from the item and its children"""
             item.setData(None, role=Qt.ItemDataRole.UserRole)
             for index in range(item.rowCount()):
                 child_item = item.child(index)
                 clear_item_data(child_item)
-        
-        for index in range(tree_items.rowCount()):
-            branch_item = tree_items.child(index)
-            clear_item_data(branch_item)
+
+        # One branch per sample now, rather than one branch holding every
+        # sample -- and a sample that never had this type simply has none.
+        for sample_id in self.tree:
+            branch_item = self.type_branch(sample_id, tree)
+            if branch_item is None:
+                continue
+            for index in range(branch_item.rowCount()):
+                clear_item_data(branch_item.child(index))
 
     def get_plot_info_from_tree(self, model):
         """

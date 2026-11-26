@@ -1373,7 +1373,7 @@ class StyleData(QObject, StyleTheme):
 
         if app_data.c_field in list(data.processed.column_attributes):
             field = app_data.c_field
-            style['CLim'] = [data.processed.get_attribute(field,'plot_min'), data.processed.get_attribute(field,'plot_max')]
+            style['CLim'] = list(data.field_limits(field, app_data.c_field_type))
             style['CLabel'] = data.processed.get_attribute(field,'label')
 
         if app_data.c_field_type.lower() in ('cluster', 'roi'):
@@ -1415,7 +1415,19 @@ class StyleData(QObject, StyleTheme):
 
         return amin, amax, scale, label
     
-    def set_axis_attributes(self, ax, field):
+    def axis_field_type(self, ax):
+        """The field type currently set on an axis, or None.
+
+        Limits depend on it: a normalized field is drawn in units of the
+        reference chemistry, so its limits are not the ones stored on the
+        column (see ``SampleObj.field_limits``).
+        """
+        try:
+            return self.app_data.get_field_type(ax)
+        except Exception:
+            return None
+
+    def set_axis_attributes(self, ax, field, field_type=None):
         """Sets axis attributes in the style toolbox
 
         Updates axes limits and labels.
@@ -1423,9 +1435,14 @@ class StyleData(QObject, StyleTheme):
         Parameters
         ----------
         ax : str
-            Axis 'x', 'y', or 'z'
+            Axis 'x', 'y', 'z', or 'c'
         field : str
             Field plotted on axis, used as column name to ``MainWindow.data.processed`` dataframe.
+        field_type : str, optional
+            Field type set on the axis, e.g. ``'Analyte (normalized)'``. By
+            default None, in which case the axis's current type is used.
+            Supplying it matters whenever the type has just changed and
+            ``app_data`` has not been updated yet.
         """
         data = self.ui.app_data.current_data
         if not data:
@@ -1434,32 +1451,44 @@ class StyleData(QObject, StyleTheme):
         if field == '' or field is None:
             return
 
+        if field_type is None:
+            field_type = self.axis_field_type(ax)
+
+        amin, amax = data.field_limits(field, field_type)
+        label = self.toggle_mineral_prefix([data.processed.get_attribute(field,'label')])[0]
+        scale = data.processed.get_attribute(field,'norm')
+
         match ax:
             case 'x':
-                xmin = data.processed.get_attribute(field,'plot_min')
-                xmax = data.processed.get_attribute(field,'plot_max')
-                self.xlim = [xmin, xmax]
-                self.xlabel = self.toggle_mineral_prefix([data.processed.get_attribute(field,'label')])[0]
-                self.xscale = data.processed.get_attribute(field,'norm')
+                self.xlim = [amin, amax]
+                self.xlabel = label
+                self.xscale = scale
             case 'y':
                 if self.plot_type == 'histogram':
-                    ymin = data.processed.get_attribute(field,'p_min')
-                    ymax = data.processed.get_attribute(field,'p_max')
-                    self.ylim = [ymin, ymax]
+                    # the y axis of a histogram is the probability axis, which
+                    # belongs to the histogram rather than to the field
+                    self.ylim = [data.processed.get_attribute(field,'p_min'),
+                                 data.processed.get_attribute(field,'p_max')]
                     self.ylabel = self.app_data.hist_plot_style
                     self.yscale = 'linear'
                 else:
-                    ymin = data.processed.get_attribute(field,'plot_min')
-                    ymax = data.processed.get_attribute(field,'plot_max')
-                    self.ylim = [ymin, ymax]
-                    self.ylabel = self.toggle_mineral_prefix([data.processed.get_attribute(field,'label')])[0]
-                    self.yscale = data.processed.get_attribute(field,'norm')
+                    self.ylim = [amin, amax]
+                    self.ylabel = label
+                    self.yscale = scale
             case 'z':
-                zmin = data.processed.get_attribute(field,'plot_min')
-                zmax = data.processed.get_attribute(field,'plot_max')
-                self.zlim = [zmin, zmax]
-                self.zlabel = self.toggle_mineral_prefix([data.processed.get_attribute(field,'label')])[0]
-                self.zscale = data.processed.get_attribute(field,'norm')
+                self.zlim = [amin, amax]
+                self.zlabel = label
+                self.zscale = scale
+            case 'c':
+                # Previously absent, so every call for the colour axis -- e.g.
+                # get_scatter_data's -- silently did nothing.
+                self.clim = [amin, amax]
+                self.clabel = label
+                # A cluster or ROI field is drawn with a discrete colormap;
+                # its column's 'norm' is still 'linear' and must not replace
+                # the 'discrete' scale selected for it.
+                if (field_type or '').lower() not in ('cluster', 'roi'):
+                    self.cscale = scale
     
     # color functions 
     def color_norm(self, N=None):
@@ -1759,31 +1788,30 @@ class StyleData(QObject, StyleTheme):
             if not data or not hasattr(data, 'processed'):
                 log(f"No processed data available for field {field}", "WARNING")
                 return
-            
-            # Check if field exists in processed data
-            if not hasattr(data.processed, field):
+
+            # `field` is a *column*, so membership is the test -- hasattr on the
+            # AttributeDataFrame was False for every real field, which made this
+            # whole function a no-op that logged a warning and returned.
+            if field not in data.processed.columns:
                 log(f"Field {field} not found in processed data", "WARNING")
                 return
-                
-            # Set axis attributes for plotting
-            # This typically involves setting up x, y, and potentially z axes
-            # based on the plot type and field being displayed
-            
-            # For map plots, typically set z-axis (color axis) values
+
+            # A map's field is drawn on the colour axis, not the z axis: 'z' is
+            # the third data axis of a ternary or 3D scatter. Setting 'z' here
+            # left CLim untouched, which is the whole point of the call.
             if hasattr(self, 'plot_type') and 'map' in self.plot_type.lower():
-                self.set_axis_attributes('z', field)
+                self.set_axis_attributes('c', field, field_type)
             # For scatter/correlation plots, may need x and y axes
-            elif hasattr(self, 'plot_type') and any(plot_type in self.plot_type.lower() 
+            elif hasattr(self, 'plot_type') and any(plot_type in self.plot_type.lower()
                                                    for plot_type in ['scatter', 'correlation']):
                 # Set both x and y axis attributes if this is a 2D plot
-                self.set_axis_attributes('x', field)
-                self.set_axis_attributes('y', field)
+                self.set_axis_attributes('x', field, field_type)
+                self.set_axis_attributes('y', field, field_type)
             else:
-                # Default: set primary axis (usually color/z-axis for most plots)
-                self.set_axis_attributes('z', field)
-                
+                self.set_axis_attributes('c', field, field_type)
+
             log(f"Initialized axis values for {field_type}>{field}", "INFO")
-            
+
         except Exception as e:
             log(f"Error initializing axis values for {field}: {e}", "ERROR")
 

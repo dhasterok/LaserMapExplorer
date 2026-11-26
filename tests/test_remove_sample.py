@@ -109,9 +109,7 @@ def test_its_plots_go_with_it(removed):
 
 def test_it_leaves_the_plot_tree(removed):
     window, _manager = removed
-    branch = window.plot_tree.treeView.branch_exists(
-        window.plot_tree.tree['Analyte'], 'RM01')
-    assert branch is None
+    assert 'RM01' not in window.plot_tree.tree
 
 
 def test_it_leaves_the_sample_list(removed):

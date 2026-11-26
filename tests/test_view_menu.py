@@ -16,7 +16,8 @@ from PyQt6.QtCore import Qt
 PAGE_ACTIONS = {
     'Home': ['Open Project', 'Add Samples', 'Import Files', 'Help', 'Theme'],
     'Plot': ['Full Map', 'Crop', 'Swap Axes', 'Correlation', 'Histogram',
-             'Scatter Plot', 'Ternary Plot', 'TEC Plot', 'Radar Plot'],
+             'Scatter Plot', 'Ternary Plot', 'TEC Plot', 'Radar Plot',
+             'Annotations'],
     # 'Clusers' is a typo in the UI itself, pinned here as-is so this test
     # tracks the toolbar rather than asserting what it ought to say.
     'Processing': ['Noise Reduction', 'Filters', 'ROI', 'Polygons', 'Clusers'],

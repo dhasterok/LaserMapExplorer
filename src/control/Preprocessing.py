@@ -450,8 +450,11 @@ class PreprocessingUI(CustomPage):
             if isinstance(self.dock.ui.plot_info, dict) \
                 and 'field_type' in self.dock.ui.plot_info \
                 and 'field' in self.dock.ui.plot_info:
-                # update x axis limits in style_dict 
-                self.dock.ui.style_data.initialize_axis_values(self.dock.ui.data, self.dock.ui.plot_info['field_type'], self.dock.ui.plot_info['field'])
+                # update x axis limits in style_dict
+                # (this used to pass `data` as an extra leading argument, so
+                # it raised a TypeError inside the dX/dY spinbox handler --
+                # swallowed, leaving the limits unchanged)
+                self.dock.ui.style_data.initialize_axis_values(self.dock.ui.plot_info['field_type'], self.dock.ui.plot_info['field'])
                 # update limits in styling tabs
                 self.dock.ui.style_data.set_axis_attributes("x",field)
 

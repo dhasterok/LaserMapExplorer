@@ -173,8 +173,7 @@ def test_the_field_list_is_rebuilt(loaded, dialogs):
 
     analytes = window.data['RM01'].processed.match_attribute('data_type', 'Analyte')
     assert 'Zz99' in analytes
-    branch = window.plot_tree.treeView.branch_exists(
-        window.plot_tree.tree['Analyte'], 'RM01')
+    branch = window.plot_tree.type_branch('RM01', 'Analyte')
     assert branch is not None
     leaves = [branch.child(i).text() for i in range(branch.rowCount())]
     assert 'Zz99' in leaves

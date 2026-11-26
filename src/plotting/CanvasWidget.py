@@ -474,20 +474,14 @@ class CanvasWidget(QWidget):
                             keep_widget = True
                             break
 
-            # Fallback: check tree items the old way
+            # Fallback: check tree items the old way. `iter_leaves` walks
+            # whatever shape the tree has, rather than assuming a fixed
+            # depth below each of its entries.
             if not keep_widget and plot_tree is not None:
-                for tree_name, tree_items in plot_tree.tree.items():
-                    for branch_idx in range(tree_items.rowCount()):
-                        branch_item = tree_items.child(branch_idx)
-                        for leaf_idx in range(branch_item.rowCount()):
-                            leaf_item = branch_item.child(leaf_idx)
-                            plot_info = leaf_item.data(role=Qt.ItemDataRole.UserRole)
-                            if plot_info and isinstance(plot_info, dict) and plot_info.get('figure') is widget:
-                                keep_widget = True
-                                break
-                        if keep_widget:
-                            break
-                    if keep_widget:
+                for _sample_id, _branch_name, leaf_item in plot_tree.iter_leaves():
+                    plot_info = leaf_item.data(role=Qt.ItemDataRole.UserRole)
+                    if plot_info and isinstance(plot_info, dict) and plot_info.get('figure') is widget:
+                        keep_widget = True
                         break
             
             # Remove from layout first

@@ -3104,7 +3104,21 @@ class SampleObj(QObject):
                     df['array'] = self.raw[field].values
 
                 #norm = self.processed.get_attribute(field, 'norm')
-                
+
+                # normalize *before* scaling, so a log-scaled normalized analyte is
+                # log10(value / refval) rather than log10(value) / refval. The two
+                # are not the same, and the latter is not a log scale of anything.
+                # The Ratio branch below has always done it in this order; doing it
+                # the other way round here fed wrong values to analyses as well as
+                # plots, via get_processed_data's use_normalized columns.
+                #
+                # .get(..., 0) treats an element missing from the reference table the
+                # same as a non-positive reference value below -- both mean "can't
+                # normalize" (NaN), rather than raising a KeyError.
+                if not self.ref_chem.empty and 'normalized' in field_type:
+                    refval = self.ref_chem.get(re.sub(r'\d', '', field).lower(), 0)
+                    df['array'] = df['array'] / refval if refval > 0 else np.nan
+
                 #perform scaling for groups of analytes with same norm parameter
                 match norm:
                     case 'log':
@@ -3115,14 +3129,6 @@ class SampleObj(QObject):
                             df['array'] = np.where((~np.isnan(df['array'])) & (df['array'] > 0), fmt.inv_logit(df['array']), np.nan)
                     case 'symlog':
                         df['array'] = np.where((~np.isnan(df['array'])) & (df['array'] > 0), fmt.symlog(df['array']), np.nan)
-                
-                # normalize
-                # .get(..., 0) treats an element missing from the reference table the
-                # same as a non-positive reference value below -- both mean "can't
-                # normalize" (NaN), rather than raising a KeyError.
-                if not self.ref_chem.empty and 'normalized' in field_type:
-                    refval = self.ref_chem.get(re.sub(r'\d', '', field).lower(), 0)
-                    df['array'] = df['array'] / refval if refval > 0 else np.nan
 
             case 'Ratio' | 'Ratio (normalized)':
                 field_1 = field.split(' / ')[0]
@@ -3153,6 +3159,91 @@ class SampleObj(QObject):
         # print(df.columns)
         # ----end debugging----
         return df
+
+    def rounded_limits(self, array):
+        """Rounds an array's range the way ``prep_data`` rounds a stored pair.
+
+        An ordinary method rather than a staticmethod: ``auto_log_methods``
+        rebinds class attributes and would pass ``self`` to a staticmethod.
+
+        Parameters
+        ----------
+        array : array-like
+            Values to take the range of. Non-finite entries are ignored.
+
+        Returns
+        -------
+        tuple
+            ``(min, max)``, or ``(None, None)`` if nothing finite is present.
+        """
+        values = np.asarray(array, dtype=float)
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            return None, None
+
+        return (fmt.oround(np.min(finite), order=2, toward=0),
+                fmt.oround(np.max(finite), order=2, toward=1))
+
+    def field_limits(self, field: str, field_type: str|None=None):
+        """Plot limits for a field *as it will actually be drawn*.
+
+        For an unnormalized field these are the stored ``plot_min``/
+        ``plot_max`` column attributes -- the values the user can edit on the
+        Styling and Field Viewer pages, and which persist with the project.
+
+        A normalized field has no column of its own: ``get_map_data``
+        divides by the reference value on the fly, so there is no stored pair
+        to read and the unnormalized one is wrong by a factor of the
+        reference value. Those limits are therefore recomputed from the
+        normalized array, rounded exactly as ``prep_data`` rounds the stored
+        pair. Going through ``get_map_data`` (rather than scaling the stored
+        limits arithmetically) keeps the limits in step with whatever that
+        function does to the values, including a change of reference
+        chemistry.
+
+        Parameters
+        ----------
+        field : str
+            Column name in ``self.processed``.
+        field_type : str, optional
+            The field type the axis is set to, e.g. ``'Analyte'`` or
+            ``'Analyte (normalized)'``. Only the normalized variants change
+            the result. By default None, i.e. treat as unnormalized.
+
+        Returns
+        -------
+        tuple
+            ``(min, max)``, either of which may be None when unavailable.
+        """
+        if not field or field not in self.processed.columns:
+            return None, None
+
+        if not field_type or 'normalized' not in field_type:
+            return (self.processed.get_attribute(field, 'plot_min'),
+                    self.processed.get_attribute(field, 'plot_max'))
+
+        array = self.get_map_data(field, field_type=field_type)['array'].values
+        return self.rounded_limits(array)
+
+    def positive_minimum(self, field: str, field_type: str|None=None):
+        """Smallest strictly positive plotted value of a field, or None.
+
+        A log scale cannot display a non-positive lower bound, so this
+        supplies the replacement. It reads the same values the plot draws,
+        which for a normalized field type is *not* the stored column.
+        """
+        if not field or field not in self.processed.columns:
+            return None
+
+        if field_type and 'normalized' in field_type:
+            values = self.get_map_data(field, field_type=field_type)['array'].values
+        else:
+            values = self.processed[field].values
+
+        values = np.asarray(values, dtype=float)
+        positive = values[np.isfinite(values) & (values > 0)]
+
+        return float(np.min(positive)) if positive.size else None
 
     def get_processed_data(self, field_types=('Analyte', 'Ratio')):
         """Gets the processed data for analysis

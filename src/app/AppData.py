@@ -553,7 +553,19 @@ class AppData(QObject):
         if self.sample_id == "":
             return False
         data_types = self.data[self.sample_id].processed.get_attribute_dict('data_type')
-        if new_field_type in data_types or new_field_type.lower() == 'none':
+
+        # The normalized types are synthesized for the dropdowns by
+        # get_field_type_list -- normalization is applied on the fly by
+        # get_map_data, not stored as a column -- so 'Analyte (normalized)'
+        # is never a 'data_type' attribute and must be matched on its base
+        # type. Without this, setting x/y/z to a normalized type raised out
+        # of the field-type combobox's signal handler, where Qt discards the
+        # exception: the axis silently kept its old type and the plot never
+        # changed. ('c' escaped it only because its setter's validate call is
+        # commented out -- see c_field_type.)
+        base_type = new_field_type.replace(' (normalized)', '')
+
+        if base_type in data_types or new_field_type.lower() == 'none':
             return True
         else:
             raise ValueError("Field type not found.")
@@ -890,13 +902,26 @@ class AppData(QObject):
         self.fieldTypeChanged.emit('c', new_field_type)
 
         # update c_field
-        available = self.field_dict.get(new_field_type, [])
+        #
+        # get_field_list, not field_dict: a normalized type has no key of its
+        # own in field_dict (normalization isn't a column), so looking it up
+        # there came back empty and blanked the colour field every time the
+        # user switched to 'Analyte (normalized)'. get_field_list strips the
+        # suffix and returns the underlying columns.
+        available = self.get_field_list(new_field_type)
+        current = self.c_field
         if new_field_type in ['', 'none', 'None'] or not available:
             # Also reached for a field type with no data yet (e.g. 'ROI'/
             # 'Stoichiometry' before anything's been computed) -- same
             # graceful reset as the explicit none case, not a KeyError.
             log(f"c_field_type.setter: resetting c_field to '' (none type or no data for {new_field_type!r})", prefix="Data")
             self.c_field = ''
+        elif current in available:
+            # Switching between a type and its normalized variant is a change
+            # of units, not of field: keep showing the same element rather
+            # than jumping back to the first in the list.
+            log(f"c_field_type.setter: keeping c_field={current!r} (still valid for {new_field_type})", prefix="Data")
+            self.c_field = current
         else:
             first_field = available[0]
             log(f"c_field_type.setter: side-effect sets c_field={first_field!r} (first of {new_field_type})", prefix="Data")

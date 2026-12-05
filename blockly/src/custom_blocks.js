@@ -32,8 +32,7 @@ import * as BlockDynamicConnection from '@blockly/block-dynamic-connection';
 import {registerFieldColour, FieldColour} from '@blockly/field-colour';
 registerFieldColour();
 import { sample_ids,fieldTypeList, baseDir } from './globals';
-import {decorateBlock, updateFieldDropdown,updateFieldTypeDropdown,addDefaultStylingBlocks,updateStylingChain, updateHistogramOptions, isBlockInChain, listSelectorChanged, updateNDimListDropdown, updateSavePlotPreview,setDefaultSaveDir } from './helper_functions'
-window.Blockly = Blockly.Blocks
+import {decorateBlock, updateFieldDropdown,updateFieldTypeDropdown,addDefaultStylingBlocks,updateStylingChain, updateHistogramOptions, isBlockInChain, listSelectorChanged, updateNDimListDropdown, updateSavePlotPreview,setDefaultSaveDir, trackStyleDefaults } from './helper_functions'
 
 /*
 Summary of Naming Conventions:
@@ -342,7 +341,7 @@ Iterate over the current set of sample IDs.
         this.setPreviousStatement(true, null);
         this.setNextStatement(true, null);
         this.setColour(180);
-        this.setTooltip('Loop over each sample in the provided directory');
+        this.setTooltip('Repeat the blocks inside for each loaded sample, selecting each in turn.');
         this.setHelpUrl('');
     }
 };
@@ -384,7 +383,7 @@ const loop_over_fields = {
         this.setPreviousStatement(true, null);
         this.setNextStatement(true, null);
         this.setColour(60);
-        this.setTooltip('Loop over each field in the selected field type');
+        this.setTooltip('Repeat the blocks inside for each field of the selected type. Plot Map and Histogram blocks inside the loop plot the loop\'s current field.');
         this.setHelpUrl('');
     }
 };
@@ -616,7 +615,7 @@ Blockly.common.defineBlocks({
 
       // Statement input that can hold select_fields_list or select_field_from_type
       this.appendStatementInput('fields')
-          .setCheck(['select_fields_list', 'select_field_from_type'])
+          .setCheck('custom_field')
           .appendField('Fields to export');
 
       // So it can be attached to the "exportTable" Value Input in correlation_analysis:
@@ -726,16 +725,15 @@ const change_pixel_dimensions= {
 
     updateDimensions: function() {
         var block = this;
-        // Call the Python function get_current_dimensions through the WebChannel
+        if (!window.blocklyBridge) return;
+        // Prefill from the current sample, but only fields still at their 0
+        // default: a block loaded from a file keeps its saved dimensions.
         window.blocklyBridge.getCurrentDimensions().then(function(dimensions) {
-            var dx = dimensions[0];
-            var dy = dimensions[1];
-            // Round dx and dy to 4 decimal places
-            dx = Number(dx.toFixed(4));
-            dy = Number(dy.toFixed(4));
-            // Set the field values
-            block.setFieldValue(dx, 'dx');
-            block.setFieldValue(dy, 'dy');
+            if (block.disposed) return;
+            var dx = Number(Number(dimensions[0]).toFixed(4));
+            var dy = Number(Number(dimensions[1]).toFixed(4));
+            if (dx > 0 && Number(block.getFieldValue('dx')) === 0) block.setFieldValue(dx, 'dx');
+            if (dy > 0 && Number(block.getFieldValue('dy')) === 0) block.setFieldValue(dy, 'dy');
         }).catch(function(error) {
             console.error('Error fetching dimensions:', error);
         });
@@ -1223,6 +1221,7 @@ const plot_histogram = {
             addDefaultStylingBlocks(this,this.workspace, defaultBlocks);
 
             const axis = 'x';
+            this.fieldTypeAxis = axis;  // used by refreshAllFieldTypeDropdowns
             updateFieldTypeDropdown(this, this.plotType, axis, 'fieldType', 'field');
             // const initialFieldType = this.getFieldValue('fieldType');
             // updateFieldDropdown(this,initialFieldType);
@@ -3343,3 +3342,12 @@ Blockly.Blocks['profiling'] = profiling;
   ['show_mass',                   { category:'STYLE', role:'STYLING',  tooltip:'Toggle mass overlays.' }],
   ['color_by_cluster',            { category:'STYLE', role:'STYLING',  tooltip:'Color by cluster assignment.' }],
 ].forEach(([type, opts]) => decorateBlock(type, opts));
+
+
+// Style blocks apply only the values the user changed (see helper_functions.js,
+// "Style overrides"); record their auto-filled defaults and persist them.
+trackStyleDefaults([
+    'x_axis', 'y_axis', 'z_axis', 'c_axis', 'font', 'tick_direction', 'aspect_ratio',
+    'add_scale', 'marker_properties', 'transparency', 'line_properties', 'color_field',
+    'colormap', 'show_mass', 'color_by_cluster',
+]);

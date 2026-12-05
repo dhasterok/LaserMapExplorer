@@ -81,82 +81,30 @@ export function decorateBlock(type, { category, role = 'ENTRY', tooltip = '' } =
 /* ---------- Sample ID guard for certain blocks ---------- */
 
 // Put this near your Blockly setup
-const WHITELIST = new Set(['load_sample', 'load_directory']);
-const DISABLED_REASON = 'Load sample to enable block';
-export function lockdownBlocks(workspace) {
-  // 1) Grey out disallowed blocks in the toolbox
-  const tbx = document.getElementById('toolbox');
-  if (tbx) {
-    const clone = tbx.cloneNode(true);
-    clone.querySelectorAll('block').forEach(node => {
-      const type = node.getAttribute('type') || '';
-      if (!WHITELIST.has(type)) {
-        node.setAttribute('disabled', 'true');
-        node.setAttribute('disabledReason', DISABLED_REASON);
-      }
-    });
-    workspace.updateToolbox(clone);
-  }
 
-  // 2) Disable any existing blocks already on the workspace
-  workspace.getAllBlocks(false).forEach(b => {
-    if (!WHITELIST.has(b.type)) b.setEnabled(false);
-  });
-
-  // 3) Auto-disable any blocks created later (dragged from toolbox or via code)
-  workspace.addChangeListener(function(e) {
-    if (e.type !== Blockly.Events.BLOCK_CREATE) return;
-    (e.ids || []).forEach(id => {
-      const b = workspace.getBlockById(id);
-      if (b && !WHITELIST.has(b.type)) b.setDisabledReason?.('Load sample to enable block');
-    });
-  });
-}
-
-function enableAllBlocks(workspace) {
-  // 1) Enable blocks in the toolbox
-  const tbx = document.getElementById('toolbox');
-  if (tbx) {
-    const clone = tbx.cloneNode(true);
-    clone.querySelectorAll('block').forEach(node => {
-      node.removeAttribute('disabled');
-      node.removeAttribute('disabledReason');
-    });
-    workspace.updateToolbox(clone);
-  }
-
-  // 2) Enable blocks already in the workspace
-  workspace.getAllBlocks(false).forEach(b => {
-    b.setDisabledReason?.('');
-  });
-}
-window.enableAllBlocks = enableAllBlocks;
 // ========== Exposing update functions for Python-side call ==========
 
 // Function: Update Sample Dropdown with IDs
 function updateSampleDropdown(sampleIds) {
-    // Step 1: Store sample IDs in the global variableaxis_and_labels
+    // Store sample IDs in the global variable used by select_samples' menu
     updateSampleIds(sampleIds);
-    // Step 2: Enable dependent blocks now that sample_ids is populated
     const workspace = Blockly.getMainWorkspace();
-    enableAllBlocks(workspace)
-    // Step 3: Update the dropdown options in the 'select_samples' block
-    const dropdownOptions = sampleIds.map(id => [id, id]);  // Convert sample IDs to dropdown format
 
-    // Iterate through all blocks and update the 'select_samples' block dropdown
-    Blockly.getMainWorkspace().getAllBlocks().forEach(function(block) {
-        if (block.type === 'select_samples') {
-            const dropdownField = block.getField('SAMPLE_IDS');
-            if (dropdownField) {
-                // Update the dropdown options dynamically
-                dropdownField.menuGenerator_ = dropdownOptions;
-                dropdownField.setValue(sampleIds.length ? sampleIds[0] : 'NONE');  // Set default value
-                block.render();  // Re-render the block to reflect the changes
-            }
+    // Refresh select_samples blocks: keep a chosen sample (even one that is
+    // not loaded right now); fill in the first sample only if none is chosen.
+    workspace.getAllBlocks(false).forEach(function(block) {
+        if (block.type !== 'select_samples') return;
+        const dropdownField = block.getField('SAMPLE_IDS');
+        if (!dropdownField) return;
+        const current = dropdownField.getValue();
+        if ((!current || current === 'NONE') && sampleIds.length) {
+            dropdownField.setValue(sampleIds[0]);
         }
+        dropdownField.forceRerender?.();
     });
 
-    console.log("Dropdown updated with sample IDs:", dropdownOptions);
+    // Field/field-type options depend on the loaded data
+    refreshAllFieldTypeDropdowns(workspace);
 }
 window.updateSampleDropdown = updateSampleDropdown;
 
@@ -315,24 +263,24 @@ window.updateFieldTypeList = updateFieldTypeList;
  * @param {string} fieldName
  */
 export function updateFieldTypeDropdown(block, plotType, axisNum='c', fieldTypeName, fieldName) {
+    if (!window.blocklyBridge) return;
     window.blocklyBridge.getFieldTypeList(axisNum.toString(), plotType).then((response) => {
-        const options = response.map(option => [option, option]);
+        if (block.disposed) return;
+        const options = (response || []).map(option => [option, option]);
         const fieldTypeDropdown = block.getField(fieldTypeName);
-        if (fieldTypeDropdown) {
-            // try to restore previous selection from block argDict or app_data
-            const prevValue = block.argDict?.[`${axisNum}_field_type`] || fieldTypeDropdown.getValue();
-            if (options.length > 0) {
-                fieldTypeDropdown.menuGenerator_ = options;
-                const validValues = new Set(options.map(o => o[1]));
-                fieldTypeDropdown.setValue(validValues.has(prevValue) ? prevValue : options[0][1]);
-            } else {
-                fieldTypeDropdown.menuGenerator_ = [['Select...', '']];
-                fieldTypeDropdown.setValue('');
-            }
-            fieldTypeDropdown.forceRerender();
-        }
-        // Once fieldType is updated, update fields accordingly
-        updateFieldDropdown(block, options.length > 0 ? options[0][1] : '', fieldName);
+        // No data loaded yet: keep whatever the block holds (e.g. a value
+        // from a saved workflow) rather than clearing it.
+        if (!fieldTypeDropdown || options.length === 0) return;
+
+        // Keep a chosen value even if this data doesn't offer it: running then
+        // reports the missing field instead of silently plotting another.
+        const current = fieldTypeDropdown.getValue();
+        fieldTypeDropdown.menuGenerator_ = options;
+        const selected = current ? current : options[0][1];
+        fieldTypeDropdown.setValue(selected);
+        fieldTypeDropdown.forceRerender?.();
+        // Refresh the matching field list for the type actually selected
+        if (fieldName) updateFieldDropdown(block, selected, fieldName);
     }).catch(error => {
         console.error('Error fetching field type list:', error);
     });
@@ -340,7 +288,8 @@ export function updateFieldTypeDropdown(block, plotType, axisNum='c', fieldTypeN
 
 /**
  * Updates the Field dropdown for a given fieldType (which must be set!).
- * Will try to restore the previous selection if it's still valid.
+ * Keeps the current selection if it's still valid; otherwise selects the
+ * first field. Leaves the value alone if no fields are available yet.
  *
  * @param {Blockly.Block} block 
  * @param {string} fieldTypeValue - e.g., 'Analyte'
@@ -348,29 +297,24 @@ export function updateFieldTypeDropdown(block, plotType, axisNum='c', fieldTypeN
  */
 export function updateFieldDropdown(block, fieldTypeValue, fieldName) {
     const typeValue = fieldTypeValue || block.getFieldValue('fieldType');
-    if (!typeValue) return;
+    if (!typeValue || !window.blocklyBridge) return;
 
     window.blocklyBridge.getFieldList(typeValue).then((response) => {
+        if (block.disposed) return;
         const options = (response || []).map(option => [option, option]);
         const dd = block.getField(fieldName);
-        if (!dd) return;
+        if (!dd || options.length === 0) return;
 
-        dd.menuGenerator_ = options.length > 0 ? options : [['Select...', '']];
+        dd.menuGenerator_ = options;
+        const current = dd.getValue();
         const validValues = new Set(options.map(o => o[1]));
-
-        // Try to restore from argDict or current dropdown value
-        const savedValue =
-            block.argDict?.[`${fieldName}`] ||  // prefer argDict
-            dd.getValue();                      // fallback to current value
-
-        if (savedValue && validValues.has(savedValue)) {
-            dd.setValue(savedValue);
-        } else if (options.length > 0) {
+        // Reset the field only when the user switched to a different field
+        // type; on (re)population keep the chosen field.
+        const typeChanged = dd.__fieldType !== undefined && dd.__fieldType !== typeValue;
+        dd.__fieldType = typeValue;
+        if (!current || (typeChanged && !validValues.has(current))) {
             dd.setValue(options[0][1]);
-        } else {
-            dd.setValue('');
         }
-
         dd.forceRerender?.();
     }).catch(error => {
         console.error('Error fetching field list:', error);
@@ -403,7 +347,9 @@ export function refreshAllFieldTypeDropdowns(workspace) {
             const fieldTypeDropdown = block.getField(ftName);
             if (fieldTypeDropdown) {
                 // Figure out axis mapping from name
-                let axis = 'c'; // default
+                // default 'c'; a block whose single field dropdown is on another
+                // axis (e.g. histogram: 'x') says so via block.fieldTypeAxis
+                let axis = block.fieldTypeAxis || 'c';
                 if (ftName.endsWith('X')) axis = 'x';
                 if (ftName.endsWith('Y')) axis = 'y';
                 if (ftName.endsWith('Z')) axis = 'z';
@@ -519,21 +465,94 @@ export function updateSavePlotPreview(block) {
  * @param {*} defaultBlocks 
  */
 export function addDefaultStylingBlocks(block, workspace, defaultBlocks) {
+    // Deferred: when a block is deserialized (opening a workflow file), its
+    // saved styling chain is attached only after init() returns. Adding the
+    // defaults synchronously used to duplicate that chain on every load.
+    setTimeout(() => {
+        if (block.isDeadOrDying?.() || block.disposed || block.isInFlyout) return;
+        const input = block.getInput('styling');
+        if (!input || !input.connection || input.connection.targetBlock()) return;
 
-    let lastConnection = block.getInput('styling').connection;
+        let lastConnection = input.connection;
+        defaultBlocks.forEach(blockType => {
+            const newBlock = workspace.newBlock(blockType);
+            newBlock.initSvg();
+            newBlock.render();
+            newBlock.previousConnection.connect(lastConnection);
+            lastConnection = newBlock.nextConnection;
+        });
+        updateStylingChain(block);
+    }, 0);
+}
 
-    // Chain the default styling blocks
-    defaultBlocks.forEach(blockType => {
-        const newBlock = workspace.newBlock(blockType);
-        newBlock.initSvg();
-        newBlock.render();
 
-        // Attach this block to the "lastConnection"
-        newBlock.previousConnection.connect(lastConnection);
+// ========== Style overrides ==========
+//
+// Style blocks are auto-filled with the plot's current defaults (see
+// updateStylingChain). Only values the user changed away from those defaults
+// are applied when the workflow runs, so untouched fields keep following each
+// sample's own defaults (e.g. axis limits inside a sample loop).
+// `block.autoValues` holds the last auto-filled value of each field and is
+// saved with the workflow (see trackStyleDefaults).
 
-        // Update lastConnection to this block's nextConnection
-        lastConnection = newBlock.nextConnection;
+/**
+ * Give style block types auto-value tracking: record initial field values and
+ * persist `autoValues` through save/load.
+ * @param {string[]} types Block type names.
+ */
+export function trackStyleDefaults(types) {
+    types.forEach(type => {
+        const def = Blockly.Blocks[type];
+        if (!def || def.__tracksStyleDefaults) return;
+        const originalInit = def.init;
+        def.init = function () {
+            originalInit.call(this);
+            this.autoValues = {};
+            for (const input of this.inputList) {
+                for (const field of input.fieldRow) {
+                    if (field.name && field.EDITABLE) this.autoValues[field.name] = field.getValue();
+                }
+            }
+        };
+        def.saveExtraState = function () {
+            return {autoValues: this.autoValues || {}};
+        };
+        def.loadExtraState = function (state) {
+            this.autoValues = Object.assign({}, this.autoValues, (state && state.autoValues) || {});
+        };
+        def.__tracksStyleDefaults = true;
     });
+}
+
+/**
+ * Whether `name` holds a user override (differs from its auto-filled value).
+ * @param {Blockly.Block} block
+ * @param {string} name Field name.
+ * @returns {boolean}
+ */
+export function isStyleOverride(block, name) {
+    const value = block.getFieldValue(name);
+    if (value === null || value === undefined || value === '') return false;
+    const auto = block.autoValues ? block.autoValues[name] : undefined;
+    return auto === undefined || String(value) !== String(auto);
+}
+
+/**
+ * Auto-fill a style field with a default, unless the user has overridden it.
+ * @param {Blockly.Block} block
+ * @param {string} name Field name.
+ * @param {*} value Default value from Python.
+ */
+function setAutoValue(block, name, value) {
+    if (value === null || value === undefined) return;
+    if (!block.getField(name)) return;
+    block.autoValues = block.autoValues || {};
+    const overridden = isStyleOverride(block, name);
+    const previous = block.getFieldValue(name);
+    block.setFieldValue(value, name);
+    // store what the field actually holds (fields normalise values, e.g. numbers)
+    block.autoValues[name] = block.getFieldValue(name);
+    if (overridden) block.setFieldValue(previous, name);
 }
 
 
@@ -649,16 +668,16 @@ function updateBinWidthAndNBins(block, range) {
  */
 export function updateNDimListDropdown(block, fieldName) {
     const fld = block.getField(fieldName);
-    if (!fld) return;
-    // e.g., ask Python for saved N-dim lists: [["REE set","ree"], ["HFSE set","hfse"]]
-    window.blocklyBridge.getSavedLists('ndim', (pairs) => {
-        const opts = (pairs && pairs.length) ? pairs : [['Select...', '']];
-        fld.menuGenerator_ = opts;
-        fld.setValue(opts[0][1]);
-        fld.forceRerender();
+    if (!fld || !window.blocklyBridge) return;
+    // Analyte sets known to Python (AppData.ndim_list_dict keys)
+    window.blocklyBridge.getNDimAnalyteSets().then((keys) => {
+        if (block.disposed || !keys || !keys.length) return;
+        fld.menuGenerator_ = keys.map(k => [k, k]);
+        const current = fld.getValue();
+        if (!current || !keys.includes(current)) fld.setValue(keys[0]);
+        fld.forceRerender?.();
     });
 }
-
   
 
 
@@ -679,8 +698,7 @@ export function updateStylingChain(plotBlock) {
       // 3a) Check if the style dictionary is empty
       const style = JSON.parse(styleStr);
       if (style.constructor === Object && Object.keys(style).length === 0) {
-        console.warn('Style dictionary not provided for plotType:', plotType);
-        return; // Exit if style is not available
+        return; // no data loaded yet: nothing to fill in
       } else {
         console.log('updating styles');
         
@@ -763,14 +781,14 @@ function updateXAxisBlock(block, style) {
 //   "XScale": "linear"
 // }
 if (style['XLabel'] !== undefined) {
-    block.setFieldValue(style['XLabel'], 'xLabel');
+    setAutoValue(block, 'xLabel', style['XLabel']);
 }
 if (style['XLim'] && Array.isArray(style['XLim'])) {
-    block.setFieldValue(style['XLim'][0], 'xLimMin');
-    block.setFieldValue(style['XLim'][1], 'xLimMax');
+    setAutoValue(block, 'xLimMin', style['XLim'][0]);
+    setAutoValue(block, 'xLimMax', style['XLim'][1]);
 }
 if (style['XScale'] !== undefined) {
-    block.setFieldValue(style['XScale'], 'xScaleDropdown');
+    setAutoValue(block, 'xScaleDropdown', style['XScale']);
 }
 block.render();
 }
@@ -788,14 +806,14 @@ function updateYAxisBlock(block, style) {
 //   "YScale": "log"
 // }
 if (style['YLabel'] !== undefined) {
-    block.setFieldValue(style['YLabel'], 'yLabel');
+    setAutoValue(block, 'yLabel', style['YLabel']);
 }
 if (style['YLim'] && Array.isArray(style['YLim'])) {
-    block.setFieldValue(style['YLim'][0], 'yLimMin');
-    block.setFieldValue(style['YLim'][1], 'yLimMax');
+    setAutoValue(block, 'yLimMin', style['YLim'][0]);
+    setAutoValue(block, 'yLimMax', style['YLim'][1]);
 }
 if (style['YScale'] !== undefined) {
-    block.setFieldValue(style['YScale'], 'yScaleDropdown');
+    setAutoValue(block, 'yScaleDropdown', style['YScale']);
 }
 block.render();
 }
@@ -813,14 +831,14 @@ function updateZAxisBlock(block, style) {
 //   "ZScale": "linear"
 // }
 if (style['ZLabel'] !== undefined) {
-    block.setFieldValue(style['ZLabel'], 'zLabel');
+    setAutoValue(block, 'zLabel', style['ZLabel']);
 }
 if (style['ZLim'] && Array.isArray(style['ZLim'])) {
-    block.setFieldValue(style['ZLim'][0], 'zLimMin');
-    block.setFieldValue(style['ZLim'][1], 'zLimMax');
+    setAutoValue(block, 'zLimMin', style['ZLim'][0]);
+    setAutoValue(block, 'zLimMax', style['ZLim'][1]);
 }
 if (style['ZScale'] !== undefined) {
-    block.setFieldValue(style['ZScale'], 'zScaleDropdown');
+    setAutoValue(block, 'zScaleDropdown', style['ZScale']);
 }
 block.render();
 }
@@ -838,14 +856,14 @@ function updateCAxisBlock(block, style) {
 //   "CScale": "log"
 // }
 if (style['CLabel'] !== undefined) {
-    block.setFieldValue(style['CLabel'], 'cLabel');
+    setAutoValue(block, 'cLabel', style['CLabel']);
 }
 if (style['CLim'] && Array.isArray(style['CLim'])) {
-    block.setFieldValue(style['CLim'][0], 'cLimMin');
-    block.setFieldValue(style['CLim'][1], 'cLimMax');
+    setAutoValue(block, 'cLimMin', style['CLim'][0]);
+    setAutoValue(block, 'cLimMax', style['CLim'][1]);
 }
 if (style['CScale'] !== undefined) {
-    block.setFieldValue(style['CScale'], 'cScaleDropdown');
+    setAutoValue(block, 'cScaleDropdown', style['CScale']);
 }
 block.render();
 }
@@ -857,11 +875,11 @@ function updateFontBlock(block, style) {
 //   "FontName": "Arial",
 //   "FontSize": 12
 // }
-if (style['FontName'] !== undefined) {
-    block.setFieldValue(style['FontName'], 'font');
+if (style['Font'] !== undefined) {
+    setAutoValue(block, 'font', style['Font']);
 }
 if (style['FontSize'] !== undefined) {
-    block.setFieldValue(String(style['FontSize']), 'fontSize');
+    setAutoValue(block, 'fontSize', String(style['FontSize']));
 }
 block.render();
 }
@@ -871,7 +889,7 @@ function updateTickDirectionBlock(block, style) {
 // e.g. style might contain:
 // { "TickDir": "out" }
 if (style['TickDir'] !== undefined) {
-    block.setFieldValue(style['TickDir'], 'tickDirectionDropdown');
+    setAutoValue(block, 'tickDirectionDropdown', style['TickDir']);
 }
 block.render();
 }
@@ -884,7 +902,7 @@ function updateAspectRatioBlock(block, style) {
 //   "TickDir": "in"
 // }
 if (style['AspectRatio'] !== undefined) {
-    block.setFieldValue(String(style['AspectRatio']), 'aspectRatio');
+    setAutoValue(block, 'aspectRatio', String(style['AspectRatio']));
 }
 block.render();
 }
@@ -898,17 +916,17 @@ function updateAddScaleBlock(block, style) {
 //   "ScaleLength": "50",
 //   "ScaleDirection": "horizontal"
 // }
-if (style['ScaleColor'] !== undefined) {
-    block.setFieldValue(style['ScaleColor'], 'scaleColor');
+if (style['OverlayColor'] !== undefined) {
+    setAutoValue(block, 'scaleColor', style['OverlayColor']);
 }
 if (style['ScaleUnits'] !== undefined) {
-    block.setFieldValue(style['ScaleUnits'], 'scaleUnits');
+    setAutoValue(block, 'scaleUnits', style['ScaleUnits']);
 }
-if (style['ScaleLength'] !== undefined) {
-    block.setFieldValue(style['ScaleLength'], 'scaleLength');
+if (style['ScaleLength'] !== undefined && style['ScaleLength'] !== null) {
+    setAutoValue(block, 'scaleLength', String(style['ScaleLength']));
 }
-if (style['ScaleDirection'] !== undefined) {
-    block.setFieldValue(style['ScaleDirection'], 'scaleDirection');
+if (style['ScaleDir'] !== undefined) {
+    setAutoValue(block, 'scaleDirection', style['ScaleDir']);
 }
 block.render();
 }
@@ -922,17 +940,17 @@ function updateMarkerPropertiesBlock(block, style) {
 //   "MarkerColor": "#FFFF00",
 //   "MarkerAlpha": 0.5  // if you want transparency
 // }
-if (style['MarkerSymbol'] !== undefined) {
-    block.setFieldValue(style['MarkerSymbol'], 'markerSymbol');
+if (style['Marker'] !== undefined) {
+    setAutoValue(block, 'markerSymbol', style['Marker']);
 }
 if (style['MarkerSize'] !== undefined) {
-    block.setFieldValue(String(style['MarkerSize']), 'markerSize');
+    setAutoValue(block, 'markerSize', String(style['MarkerSize']));
 }
 if (style['MarkerColor'] !== undefined) {
-    block.setFieldValue(style['MarkerColor'], 'markerColor');
+    setAutoValue(block, 'markerColor', style['MarkerColor']);
 }
 // If you handle marker alpha:
-// block.setFieldValue(String(style['MarkerAlpha']), 'transparency');
+// setAutoValue(block, 'transparency', String(style['MarkerAlpha']));
 block.render();
 }
 
@@ -942,7 +960,7 @@ function updateTransparencyBlock(block, style) {
     //   "MarkerAlpha": 0.5  // if you want transparency
     // }
     if (style['MarkerAlpha'] !== undefined) {
-        block.setFieldValue(String(style['MarkerAlpha']), 'transparency');
+        setAutoValue(block, 'transparency', String(style['MarkerAlpha']));
     }
     block.render();
     }
@@ -955,10 +973,10 @@ function updateLinePropertiesBlock(block, style) {
 //   "LineColor": "#00FF00"
 // }
 if (style['LineWidth'] !== undefined) {
-    block.setFieldValue(String(style['LineWidth']), 'lineWidth');
+    setAutoValue(block, 'lineWidth', String(style['LineWidth']));
 }
 if (style['LineColor'] !== undefined) {
-    block.setFieldValue(style['LineColor'], 'lineColor');
+    setAutoValue(block, 'lineColor', style['LineColor']);
 }
 block.render();
 }
@@ -971,10 +989,10 @@ function updateColorFieldBlock(block, style) {
 //   "ColorFieldOption": "option1"
 // }
 if (style['ColorFieldType'] !== undefined) {
-    block.setFieldValue(style['ColorFieldType'], 'fieldType');
+    setAutoValue(block, 'fieldType', style['ColorFieldType']);
 }
 if (style['ColorFieldOption'] !== undefined) {
-    block.setFieldValue(style['ColorFieldOption'], 'field');
+    setAutoValue(block, 'field', style['ColorFieldOption']);
 }
 block.render();
 }
@@ -987,16 +1005,16 @@ function updateColormapBlock(block, style) {
 //   "Reverse": true,
 //   "Direction": "vertical"
 // }
-if (style['ColormapName'] !== undefined) {
-    block.setFieldValue(style['ColormapName'], 'colormap');
+if (style['Colormap'] !== undefined) {
+    setAutoValue(block, 'colormap', style['Colormap']);
 }
-if (style['Reverse'] !== undefined) {
+if (style['CbarReverse'] !== undefined) {
     // FieldCheckbox expects "TRUE" or "FALSE"
-    const checkboxVal = style['Reverse'] ? 'TRUE' : 'FALSE';
-    block.setFieldValue(checkboxVal, 'reverse');
+    const checkboxVal = style['CbarReverse'] ? 'TRUE' : 'FALSE';
+    setAutoValue(block, 'reverse', checkboxVal);
 }
-if (style['Direction'] !== undefined) {
-    block.setFieldValue(style['Direction'], 'direction');
+if (style['CbarDir'] !== undefined) {
+    setAutoValue(block, 'direction', style['CbarDir']);
 }
 block.render();
 }
@@ -1009,7 +1027,7 @@ function updateShowMassBlock(block, style) {
 // }
 if (style['ShowMass'] !== undefined) {
     const checkboxVal = style['ShowMass'] ? 'TRUE' : 'FALSE';
-    block.setFieldValue(checkboxVal, 'showMass');
+    setAutoValue(block, 'showMass', checkboxVal);
 }
 block.render();
 }
@@ -1020,7 +1038,7 @@ function updateColorByClusterBlock(block, style) {
 //   "ClusterType": "cluster1"
 // }
 if (style['ClusterType'] !== undefined) {
-    block.setFieldValue(style['ClusterType'], 'clusterType');
+    setAutoValue(block, 'clusterType', style['ClusterType']);
 }
 block.render();
 }

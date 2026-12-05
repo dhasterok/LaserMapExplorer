@@ -1,5 +1,6 @@
 // Import Blockly core.
 import * as Blockly from 'blockly/core';
+import './field_patches';  // must run before any block is defined
 import * as BlockDynamicConnection from '@blockly/block-dynamic-connection';
 // Import a message file.
 import * as En from 'blockly/msg/en';
@@ -8,7 +9,7 @@ import {pythonGenerator} from 'blockly/python';
 import { sample_ids, setBaseDir } from './globals';
 import './custom_blocks';  // Import custom blocks
 import './python_generators';  // Import python generators
-import {lockdownBlocks, } from './helper_functions';  // Import helper functions
+import { refreshAllFieldTypeDropdowns } from './helper_functions';  // Import helper functions
 
 Blockly.setLocale(En);  // Set the locale to English
 
@@ -38,7 +39,6 @@ const workspace = Blockly.inject('blocklyDiv', {
     sounds: true,
     rtl: false,
 });
-lockdownBlocks(workspace);  // disables everything except load_sample & load_directory
 // Add a change listener to finalize connections dynamically when blocks are removed or rearranged
 workspace.addChangeListener(BlockDynamicConnection.finalizeConnections);
 
@@ -62,9 +62,18 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
     /**
      * Sends code back to python to execute
      */
-    function sendCodeToPython() {
-        // Generate Python code from Blockly
-        var code = pythonGenerator.workspaceToCode(workspace);
+    function sendCodeToPython(event) {
+        // Selection/clicks/scrolling don't change the code
+        if (event && event.isUiEvent) return;
+        // Generate Python code from Blockly. A failure in one block's generator
+        // must not silently freeze the code panel for the whole workspace.
+        var code;
+        try {
+            code = pythonGenerator.workspaceToCode(workspace);
+        } catch (e) {
+            console.error(e);
+            code = '# Code generation failed: ' + String(e.message || e).replace(/\n/g, ' ') + '\n';
+        }
         
         // Send the code to Python via WebChannel
         if (window.blocklyBridge) {
@@ -106,7 +115,14 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
                         var block = workspace.getBlockById(workspace.doubleClickBlock_);
                         if (block) {
                             // Execute the block and connected blocks
-                            const code = executeBlocks(block);
+                            let code;
+                            try {
+                                code = executeBlocks(block);
+                                if (Array.isArray(code)) code = code[0];  // value blocks
+                            } catch (e) {
+                                console.error(e);
+                                return;
+                            }
 
                             // Send the generated code to Python
                             if (window.blocklyBridge) {
@@ -133,14 +149,14 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
 });
 
 /**
- * Handles resizing blockly workspace
+ * Keep the workspace sized to the web view (the page fills the view, see index.html).
  */
 function resizeBlocklyWorkspace() {
-    const blocklyDiv = document.getElementById('blocklyDiv');
     Blockly.svgResize(window.workspace);
 }
-
+window.addEventListener('resize', resizeBlocklyWorkspace);
 resizeBlocklyWorkspace();
+window.resizeBlocklyWorkspace = resizeBlocklyWorkspace;
 
 /**
  * Serializes the current workspace state (all blocks) to a JSON string.
@@ -161,6 +177,8 @@ function loadWorkspaceStateJSON(stateStr) {
     window.workspace.clear();
     const state = JSON.parse(stateStr);
     Blockly.serialization.workspaces.load(state, window.workspace);
+    // Populate dropdown options if data is already loaded (keeps saved values)
+    refreshAllFieldTypeDropdowns(window.workspace);
 }
 
 /**
@@ -177,5 +195,51 @@ function addBlockToWorkspace(blockJson) {
 window.getWorkspaceStateJSON = getWorkspaceStateJSON;
 window.loadWorkspaceStateJSON = loadWorkspaceStateJSON;
 window.addBlockToWorkspace = addBlockToWorkspace;
+
+/**
+ * Append a captured action's block to the end of the workspace's main stack.
+ * Mirrors WorkflowFile.append_block on the Python side: an empty workspace
+ * starts with a load_directory block for `dataDir`; a block identical to the
+ * last one, or a select_samples for the sample already selected, is skipped.
+ * @param {string} blockJson JSON-encoded {type, fields}
+ * @param {?string} dataDir Directory of the captured sample's data
+ */
+function appendCapturedBlock(blockJson, dataDir) {
+    const ws = window.workspace;
+    const state = JSON.parse(blockJson);
+    const tops = ws.getTopBlocks(true);
+
+    // Captured actions go on the stack that loads data; create one if needed
+    let root = tops.find(t => t.type === 'load_directory' || t.type === 'load_sample') || null;
+    if (!root && dataDir) {
+        const bottom = tops.reduce((y, t) => Math.max(y, t.getRelativeToSurfaceXY().y + t.getHeightWidth().height), 0);
+        root = Blockly.serialization.blocks.append(
+            {type: 'load_directory', x: 20, y: tops.length ? bottom + 40 : 20, fields: {DIR: dataDir}}, ws);
+    }
+    if (!root && tops.length) root = tops[0];
+    let last = root;
+    if (last) while (last.getNextBlock()) last = last.getNextBlock();
+
+    if (last) {
+        const sameAsLast = last.type === state.type && Object.entries(state.fields || {})
+            .every(([name, value]) => last.getFieldValue(name) === value);
+        if (sameAsLast) return;
+        if (state.type === 'select_samples') {
+            let selected = null;
+            for (let b = root; b; b = b.getNextBlock()) {
+                if (b.type === 'select_samples') selected = b.getFieldValue('SAMPLE_IDS');
+            }
+            if (selected === (state.fields || {}).SAMPLE_IDS) return;
+        }
+    }
+
+    const block = Blockly.serialization.blocks.append(state, ws);
+    if (last && last.nextConnection && block.previousConnection) {
+        last.nextConnection.connect(block.previousConnection);
+    } else if (!last) {
+        block.moveBy(20, 20);
+    }
+}
+window.appendCapturedBlock = appendCapturedBlock;
 
 

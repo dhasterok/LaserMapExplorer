@@ -1,1043 +1,507 @@
 /******************************
  * Python Generators for Custom Blocks
+ *
+ * Generated code runs inside `LameBlockly` (src/workflow/BlocklyModules.py),
+ * so `self` is that execution context. Helpers it provides for this code:
+ *
+ * - self.require_sample()      current sample's data, raising a clear error if none
+ * - self.select_sample(id)     select (and load) a sample by ID
+ * - self.prepare_style()       reset the plot type's style to data-driven defaults
+ * - self.set_style(name, v)    apply one styling override (types coerced in Python)
+ * - self.render_plot()         create the plot, record it, apply display policy
+ *
+ * Every plot block follows the same order: set plot type and fields ->
+ * prepare_style() -> styling overrides -> render_plot(), so styling blocks
+ * override the defaults instead of being overwritten by them.
  ******************************/
-// Import a generator.
 import {pythonGenerator, Order} from 'blockly/python';
-import { sample_ids } from './globals';
-import {getCategorizedStyleDictCode} from './helper_functions'
+import { isStyleOverride } from './helper_functions';
+
+/* ---------- helpers ---------- */
+
+/** Quote a value as a Python string literal ('' for null/undefined). */
+function q(generator, value) {
+    return generator.quote_(value === null || value === undefined ? '' : String(value));
+}
+
+/** Code of a statement input with indentation removed (flat sub-block code). */
+function dedent(code) {
+    return (code || '').replace(/^ +/gm, '');
+}
+
+function stylingCode(block, generator, input = 'styling') {
+    if (!block.getInput(input)) return '';
+    return dedent(generator.statementToCode(block, input) || '');
+}
+
+/** Whether `block` sits (at any depth) inside a loop_over_fields block. */
+function inFieldLoop(block) {
+    for (let p = block.getSurroundParent(); p; p = p.getSurroundParent()) {
+        if (p.type === 'loop_over_fields') return true;
+    }
+    return false;
+}
+
+/** Python expressions for a single-field plot's field type and field. */
+function plotField(block, generator, typeName = 'fieldType', fieldName = 'field') {
+    if (inFieldLoop(block)) return {type: '_loop_field_type', field: '_loop_field'};
+    return {type: q(generator, block.getFieldValue(typeName)), field: q(generator, block.getFieldValue(fieldName))};
+}
+
+/** Standard tail of a plot block: styling overrides, then render. */
+function plotTail(block, generator, plotter = null) {
+    let code = 'self.prepare_style()\n';
+    code += stylingCode(block, generator);
+    code += plotter ? `self.render_plot(${plotter})\n` : 'self.render_plot()\n';
+    return code;
+}
+
+/**
+ * Lines applying a style block's user overrides (see isStyleOverride).
+ * @param {Array} specs entries [fieldName, styleAttr] or [[minField, maxField], limAttr]
+ */
+function styleLines(block, generator, specs, label) {
+    const lines = [];
+    for (const [field, attr] of specs) {
+        if (Array.isArray(field)) {
+            const [lo, hi] = field;
+            if (isStyleOverride(block, lo) || isStyleOverride(block, hi)) {
+                const lov = isStyleOverride(block, lo) ? q(generator, block.getFieldValue(lo)) : 'None';
+                const hiv = isStyleOverride(block, hi) ? q(generator, block.getFieldValue(hi)) : 'None';
+                lines.push(`self.set_style('${attr}', [${lov}, ${hiv}])`);
+            }
+        } else if (isStyleOverride(block, field)) {
+            const value = block.getFieldValue(field);
+            const pyValue = (value === 'TRUE' || value === 'FALSE') ? (value === 'TRUE' ? 'True' : 'False') : q(generator, value);
+            lines.push(`self.set_style('${attr}', ${pyValue})`);
+        }
+    }
+    if (!lines.length) return '';
+    return `# ${label}\n` + lines.join('\n') + '\n';
+}
+
+/* ---------- Global settings ---------- */
 
 pythonGenerator.forBlock['display_figure'] = function (block, generator) {
-  const show = block.getFieldValue('SHOW') === 'TRUE' ? 'True' : 'False';
-  let code  = `# display_figure block\n`;
-  code     += `self.display_figures = ${show}\n`;
-  return code;
+    const show = block.getFieldValue('SHOW') === 'TRUE' ? 'True' : 'False';
+    return `self.display_figures = ${show}\n`;
 };
 
 pythonGenerator.forBlock['record_notes'] = function (block, generator) {
-  const record = block.getFieldValue('RECORD') === 'TRUE' ? 'True' : 'False';
-  let code  = `# record_notes block\n`;
-  code     += `self.record_notes = ${record}\n`;
-  return code;
+    const record = block.getFieldValue('RECORD') === 'TRUE' ? 'True' : 'False';
+    return `self.record_notes = ${record}\n`;
 };
 
-// Python Generator: Load Directory
-pythonGenerator.forBlock['load_directory'] = function(block, generator) {
-    var dir_name = generator.quote_(block.getFieldValue('DIR'));
-    // Generate code with or without directory parameter
-    // self is instance of Workflow class
-    var code = (dir_name === "'directory path'")
-        ? 'self.io.open_directory()\nself.store_sample_ids()\n'
-        : 'self.io.open_directory(' + dir_name + ', )\nself.store_sample_ids()\n';
-    code += 'self.io.initialize_sample_object(self.outlier_method, self.negative_method)\n';  
-    return code;
+/* ---------- File I/O ---------- */
+
+pythonGenerator.forBlock['load_directory'] = function (block, generator) {
+    const dir = block.getFieldValue('DIR');
+    const arg = (!dir || dir === 'directory path') ? '' : q(generator, dir);
+    return `if not self.io.open_directory(${arg}):\n` +
+           `    raise RuntimeError("No samples were loaded from the directory.")\n` +
+           'self.store_sample_ids()\n' +
+           'self.require_sample()\n';
 };
 
-pythonGenerator.forBlock['load_sample'] = function(block, generator) {
-    var dir_name = generator.quote_(block.getFieldValue('DIR'));
-    // Generate code with or without directory parameter
-    var code = (dir_name === "'file path'")
-        ? 'self.io.open_sample()\nself.store_sample_ids()\n'
-        : 'self.io.open_sample(' + dir_name + ')\nself.store_sample_ids()\n'
-        
-    code += 'self.io.initialize_sample_object(self.outlier_method, self.negative_method)\n';  
-    return code;
+pythonGenerator.forBlock['load_sample'] = function (block, generator) {
+    const path = block.getFieldValue('DIR');
+    const arg = (!path || path === 'file path') ? '' : q(generator, path);
+    return `if not self.io.open_sample(${arg}):\n` +
+           `    raise RuntimeError("No sample was loaded.")\n` +
+           'self.store_sample_ids()\n' +
+           'self.require_sample()\n';
 };
 
-
-// Python Generator: Select Samples
-pythonGenerator.forBlock['select_samples'] = function(block, generator) {
-    var sample_id = generator.quote_(block.getFieldValue('SAMPLE_IDS'));
-    var code = 'self.change_sample(self.app_data.sample_list.index(' + sample_id + '))\n';
-    return code;
+pythonGenerator.forBlock['loop_over_samples'] = function (block, generator) {
+    const body = generator.statementToCode(block, 'DO') || generator.INDENT + 'pass\n';
+    return 'for _loop_sample_id in list(self.app_data.sample_list):\n' +
+           generator.INDENT + 'self.select_sample(_loop_sample_id, save_analysis=False)\n' +
+           body;
 };
 
-pythonGenerator.forBlock['select_analytes'] = function(block,generator) {
-    var analyteSelectorValue = block.getFieldValue('analyteSelectorDropdown');
-    var code = '';
-    
-    if (analyteSelectorValue === 'Current selection') {
-        code = '';
-    } else if (analyteSelectorValue === 'Analyte selector') {
+pythonGenerator.forBlock['loop_over_fields'] = function (block, generator) {
+    const fieldType = q(generator, block.getFieldValue('fieldType') || 'Analyte');
+    const body = generator.statementToCode(block, 'DO') || generator.INDENT + 'pass\n';
+    return `_loop_field_type = ${fieldType}\n` +
+           'for _loop_field in self.get_field_list(_loop_field_type):\n' +
+           body;
+};
+
+pythonGenerator.forBlock['export_table'] = function (block, generator) {
+    const fields = dedent(generator.statementToCode(block, 'fields') || '');
+    return [`[${fields.replace(/\n/g, ' ')}]`, Order.ATOMIC];
+};
+
+pythonGenerator.forBlock['save_plot'] = function (block, generator) {
+    const directory  = block.getFieldValue('DIRECTORY') || '.';
+    const basename   = block.getFieldValue('BASENAME')  || 'plot';
+    const saveFigure = block.getFieldValue('SAVE_FIGURE') === 'TRUE' ? 'True' : 'False';
+    const figType    = block.getFieldValue('FIG_TYPE')   || 'png';
+    const saveData   = block.getFieldValue('SAVE_DATA') === 'TRUE' ? 'True' : 'False';
+    const dataType   = block.getFieldValue('DATA_TYPE')  || 'csv';
+    return (
+        'if self.canvas is None:\n' +
+        '    raise RuntimeError("Nothing to save: put the save block after a plot block.")\n' +
+        "if not self.plot_info.get('skip_save'):\n" +
+        '    self.io.save_plot(\n' +
+        '        canvas=self.canvas,\n' +
+        `        save_figure_flag=${saveFigure},\n` +
+        `        save_data_flag=${saveData},\n` +
+        '        parent=None,\n' +
+        `        settings={'directory': ${q(generator, directory)}, 'basename': ${q(generator, basename)}, ` +
+        `'fig_type': ${q(generator, figType)}, 'data_type': ${q(generator, dataType)}},\n` +
+        '    )\n'
+    );
+};
+
+/* ---------- Samples and fields ---------- */
+
+pythonGenerator.forBlock['select_samples'] = function (block, generator) {
+    const sampleId = block.getFieldValue('SAMPLE_IDS');
+    if (!sampleId || sampleId === 'NONE') {
+        return 'raise RuntimeError("Select sample block: no sample chosen. Run the load block first, then pick a sample.")\n';
+    }
+    return `self.select_sample(${q(generator, sampleId)})\n`;
+};
+
+pythonGenerator.forBlock['select_analytes'] = function (block, generator) {
+    const selector = block.getFieldValue('analyteSelectorDropdown');
+    let code = '';
+    if (selector === 'Analyte selector') {
         code = 'self.open_select_analyte_dialog()\n';
-        code += `self.refresh_saved_lists_dropdown('Analyte')\n`
-    } else if (analyteSelectorValue === 'Saved lists') {''
-        var savedListName = block.getFieldValue('analyteSavedListsDropdown');
-        var quotedListName = generator.quote_(savedListName);
-        code = 'self.update_analyte_selection_from_file(' + quotedListName + ')\n';
+    } else if (selector === 'Saved lists') {
+        const name = block.getFieldValue('analyteSavedListsDropdown');
+        if (!name || name === 'None') {
+            return 'raise RuntimeError("Select analytes block: choose a saved list.")\n';
+        }
+        code = `self.update_analyte_selection_from_file(${q(generator, name)})\n`;
+    } else {
+        return '';  // 'Current selection'
     }
-    code += 'self.refresh_all_field_type_dropdowns()\n';
-    return code;
-};
-  
-pythonGenerator.forBlock['select_field_from_type'] = function(block, generator) {
-  const fieldTypeValue = block.getFieldValue('fieldType') || '';
-  const fieldValue     = block.getFieldValue('field') || '';
-
-  if (!fieldValue || fieldValue === 'Select...') {
-    return ''; // no code if nothing chosen
-  }
-
-  const quotedField = generator.quote_(fieldValue);
-  // Optionally: norm info (you could attach via another dropdown later)
-  return quotedField + ",\n";
+    return code + 'self.refresh_all_field_type_dropdowns()\n';
 };
 
-// Python code generator for the select_analytes block
-pythonGenerator.forBlock['select_ref_val'] = function(block) {
-    const refValue = block.getFieldValue('refValueDropdown'); // Get selected dropdown value
-    let code = `self.ref_selected = True\n`; // Python function call
-    code += `self.app_data.update_ref_chem_index('${refValue}')\n`; // Python function call
-    return code;
+// Field-list items: each yields Python list items ("'Fe57',") for the list
+// built by their container (export table, cluster options).
+pythonGenerator.forBlock['select_field_from_type'] = function (block, generator) {
+    const fieldType = block.getFieldValue('fieldType') || '';
+    const field = block.getFieldValue('field') || '';
+    if (field === '__ALL__') return `*self.get_field_list(${q(generator, fieldType)}),\n`;
+    if (!field || field === '__NONE__' || field === 'Select...') return '';
+    return `${q(generator, field)},\n`;
 };
 
-pythonGenerator.forBlock['change_pixel_dimensions'] = function(block, generator) {
-    var dx = block.getFieldValue('dx');
-    var dy = block.getFieldValue('dy');
-    var code = 'self.data[self.app_data.sample_id].update_resolution(dx ='+dx+ ', dy ='+ dy+')\n';
-    return code;
+pythonGenerator.forBlock['select_fields_list'] = function (block, generator) {
+    const selector = block.getFieldValue('fieldSelectorDropdown');
+    if (selector === 'Saved lists') {
+        const name = block.getFieldValue('fieldSavedListsDropdown');
+        if (!name || name === 'None') return '';
+        return `*self.load_fields_from_saved_list(${q(generator, name)}),\n`;
+    }
+    if (selector === 'Current selection') return `*self.app_data.selected_fields('Analyte'),\n`;
+    return '';
 };
 
-
-pythonGenerator.forBlock['swap_pixel_dimensions'] = function(block) {
-    var code = 'self.data[self.app_data.sample_id].swap_resolution\n';
-    return code;
+pythonGenerator.forBlock['select_ref_val'] = function (block, generator) {
+    const refValue = block.getFieldValue('refValueDropdown');
+    return `self.app_data.update_ref_chem_index(${q(generator, refValue)})\n` +
+           'self.ref_selected = True\n';
 };
 
-pythonGenerator.forBlock['swap_x_y'] = function(block) {
-    var code = 'self.data[self.app_data.sample_id].swap_xy\n';
-    return code;
+pythonGenerator.forBlock['change_pixel_dimensions'] = function (block, generator) {
+    const dx = Number(block.getFieldValue('dx'));
+    const dy = Number(block.getFieldValue('dy'));
+    if (!(dx > 0) || !(dy > 0)) {
+        return 'raise RuntimeError("Set dimensions block: dx and dy must be greater than 0.")\n';
+    }
+    return `self.require_sample().update_resolution('x', float(${dx}))\n` +
+           `self.require_sample().update_resolution('y', float(${dy}))\n`;
 };
 
-pythonGenerator.forBlock['select_outlier_method'] = function(block) {
-    var method = block.getFieldValue('outlierMethodDropdown');
-    var code = '';
+pythonGenerator.forBlock['swap_pixel_dimensions'] = function () {
+    return 'self.require_sample().swap_resolution()\n';
+};
 
+pythonGenerator.forBlock['swap_x_y'] = function () {
+    return 'self.require_sample().swap_xy()\n';
+};
+
+pythonGenerator.forBlock['select_outlier_method'] = function (block, generator) {
+    const method = block.getFieldValue('outlierMethodDropdown');
+    const num = name => {
+        const v = Number(block.getFieldValue(name));
+        return Number.isFinite(v) ? String(v) : 'None';
+    };
+    let code = '';
     if (method === 'quantile criteria') {
-        var uB = block.getFieldValue('uB');
-        var lB = block.getFieldValue('lB');
-        code += `self.update_bounds(ub=${uB}, lb=${uB})\n`;
+        code += `self.update_bounds(ub=${num('uB')}, lb=${num('lB')})\n`;
+    } else if (method === 'quantile and distance criteria') {
+        code += `self.update_bounds(ub=${num('uB')}, lb=${num('lB')}, d_ub=${num('dUB')}, d_lb=${num('dLB')})\n`;
     }
-    if (method === 'quantile and distance criteria') {
-        var uB = block.getFieldValue('uB');
-        var lB = block.getFieldValue('lB');
-        var dUB = block.getFieldValue('dUB');
-        var dLB = block.getFieldValue('dLB');
-        code += `self.update_bounds(ub=${uB}, lb=${uB}, d_ub=${dUB}, d_lb=${dLB})\n`;
+    code += `self.outlier_method = ${q(generator, method)}\n`;
+    code += `self.require_sample().outlier_method = ${q(generator, method)}\n`;
+    return code;
+};
+
+pythonGenerator.forBlock['neg_handling_method'] = function (block, generator) {
+    const method = block.getFieldValue('negMethodDropdown');
+    return `self.negative_method = ${q(generator, method)}\n` +
+           `self.require_sample().negative_method = ${q(generator, method)}\n`;
+};
+
+/* ---------- Plots ---------- */
+
+pythonGenerator.forBlock['plot_map'] = function (block, generator) {
+    const {type, field} = plotField(block, generator);
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           "self.style_data.plot_type = 'field map'\n" +
+           `self.app_data.c_field_type = ${type}\n` +
+           `self.app_data.c_field = ${field}\n` +
+           plotTail(block, generator);
+};
+
+pythonGenerator.forBlock['plot_correlation'] = function (block, generator) {
+    const method = q(generator, block.getFieldValue('method'));
+    const r2 = block.getFieldValue('rSquared') === 'TRUE' ? 'True' : 'False';
+    const exportFields = generator.valueToCode(block, 'exportTable', Order.NONE);
+    let code = `self.block_id = ${q(generator, block.id)}\n` +
+               "self.style_data.plot_type = 'correlation'\n" +
+               `self.app_data.corr_method = ${method}\n` +
+               `self.app_data.corr_squared = ${r2}\n` +
+               plotTail(block, generator);
+    if (exportFields) code += `self.export_table(${exportFields})\n`;
+    return code;
+};
+
+pythonGenerator.forBlock['plot_histogram'] = function (block, generator) {
+    const {type, field} = plotField(block, generator);
+    const histType = q(generator, block.getFieldValue('histType') || 'PDF');
+    let nBins = 100;
+    const options = block.getInputTargetBlock('histogramOptions');
+    if (options && options.type === 'histogram_options') {
+        const n = Number(options.getFieldValue('nBins'));
+        if (Number.isFinite(n) && n > 0) nBins = Math.round(n);
     }
-    
-    code += `self.data[self.app_data.sample_id].outlier_method='${method}'\n`;
-    return code;
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           "self.style_data.plot_type = 'histogram'\n" +
+           `self.app_data.x_field_type = ${type}\n` +
+           `self.app_data.x_field = ${field}\n` +
+           `self.app_data.c_field_type = ${type}\n` +
+           `self.app_data.c_field = ${field}\n` +
+           `self.app_data.hist_plot_style = ${histType}\n` +
+           `self.app_data.hist_num_bins = ${nBins}\n` +
+           plotTail(block, generator);
 };
 
-
-pythonGenerator.forBlock['neg_handling_method'] = function(block) {
-    var method = block.getFieldValue('negMethodDropdown');
-    
-     var code = `self.data[self.app_data.sample_id].negative_method='${method}'\n`;
-    return code;
+// Consumed by plot_histogram (bin count); emits nothing itself.
+pythonGenerator.forBlock['histogram_options'] = function () {
+    return '';
 };
 
-pythonGenerator.forBlock['select_fields_list'] = function(block,generator) {
-  const selector = block.getFieldValue('fieldSelectorDropdown');
-  if (selector === 'Current selection') {
-    return '';  // nothing new
-  }
-  if (selector === 'Field selector') {
-    return '# field selector dialog (handled separately)\n';
-  }
-  if (selector === 'Saved lists') {
-    const savedListName = block.getFieldValue('fieldSavedListsDropdown');
-    const quoted = generator.quote_(savedListName);
-    // Emit a call that expands into fields in Python
-    return `*self.load_fields_from_saved_list(${quoted}),\n`;
-  }
-  return '';
+pythonGenerator.forBlock['plot_biplot'] = function (block, generator) {
+    const plotType = block.getFieldValue('SHOW_HEATMAP') === 'TRUE' ? 'heatmap' : 'scatter';
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           `self.style_data.plot_type = '${plotType}'\n` +
+           `self.app_data.x_field_type = ${q(generator, block.getFieldValue('fieldTypeX'))}\n` +
+           `self.app_data.x_field = ${q(generator, block.getFieldValue('fieldX'))}\n` +
+           `self.app_data.y_field_type = ${q(generator, block.getFieldValue('fieldTypeY'))}\n` +
+           `self.app_data.y_field = ${q(generator, block.getFieldValue('fieldY'))}\n` +
+           "self.app_data.z_field = ''\n" +
+           stylingCode(block, generator, 'extras') +
+           plotTail(block, generator);
 };
 
-
-
-/*
-// Python Generator: Sample IDs List
-pythonGenerator.forBlock['sample_ids_list_block'] = function(block, generator) {
-    const code = JSON.stringify(sample_ids);  // Generates Python list from global sample_ids variable
-    return code;
-};
-*/
-// Python Generator: Iterate Through Sample IDs
-pythonGenerator.forBlock['loop_over_samples'] = function(block, generator) {
-    var variable_sample_ids = JSON.stringify(sample_ids);
-    var statements_do = generator.statementToCode(block, 'DO');
-    var code = 'for field in ' + variable_sample_ids + ':\n' +
-        generator.INDENT + 'self.change_sample(self.app_data.sample_list.index(sample_id), save_analysis= False)\n' +
-        statements_do;
-    return code;
-};
-
-
-// Python Generator: Iterate Through Sample IDs
-pythonGenerator.forBlock['loop_over_fields'] = function(block, generator) {
-    var field_type = block.plotType ? generator.quote_(block.fieldType) : 'Analyte';
-    var statements_do = generator.statementToCode(block, 'DO');
-    var code = 'for field in get_field_list(' + field_type + '):\n' +
-        statements_do;
-    return code;
-};
-
-pythonGenerator.forBlock['plot_map'] = function(block, generator) {
-    // Retrieve the stored fieldType from the block
-    const field_type = generator.quote_(block.getFieldValue('fieldType'));
-    // Retrieve the stored field from the block
-    const field = generator.quote_(block.getFieldValue('field'));
-
-    const plot_type = generator.quote_('field map');
-    
-    // Insert sub-block statements
-    let subBlocksCode = generator.statementToCode(block, 'styling') || ''
-
-    // remove *all* leading spaces:
-    subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-
-    let code = subBlocksCode + '\n';
-    const block_id = generator.quote_(block.id);
-    code += `self.block_id = ${block_id}\n`;
-    // update self.style.style_dict with `style_dict`
-    code += 
-    `self.style_data.plot_type =${plot_type}\n` +
-    `self.app_data.c_field =${field}\n` +
-    `self.app_data.c_field_type =${field_type}\n`;
-    // generator.INDENT +`self.update_axis_limits(style_dict, ${field})\n`;
-    code += 'self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n';
-    // 5) Plot
-
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
-    return code;
-};
-
-pythonGenerator.forBlock['plot_correlation'] = function(block, generator) {
-    // Retrieve the stored field from the block
-    const r_2 = generator.quote_(block.getFieldValue('rSquared'));
-    const plot_type = generator.quote_('field map');
-    const corr_method = generator.quote_(block.getFieldValue('method'));
+function ternaryFields(block, generator) {
     let code = '';
-    const block_id = generator.quote_(block.id);
-    code += `self.block_id = ${block_id}\n`;
-    // Insert sub-block statements
-    let subBlocksCode = generator.statementToCode(block, 'exportTable') || ''
-
-    // remove *all* leading spaces:
-    if (subBlocksCode !== '' && subBlocksCode !== null){
-        subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-
-        code += subBlocksCode + '\n';
-    }
-    
-    // 5) Plot
-    code +=`self.style_data.plot_type =${plot_type}\n` ;
-    code +=`self.app_data.corr_method =${corr_method}\n`;
-    code +=`self.app_data.corr_squared =${r_2}\n`;
-    code += 'self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n';
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
-    return code;
-};
-
-pythonGenerator.forBlock['plot_histogram'] = function(block, generator) {
-    // Retrieve block fields
-    const hist_type = generator.quote_(block.getFieldValue('histType'));
-    const field_type = generator.quote_(block.getFieldValue('fieldType'));
-    const field = generator.quote_(block.getFieldValue('field'));
-    const plot_type = generator.quote_('histogram');
-
-    let code = '';
-    const block_id = generator.quote_(block.id);
-    code += `self.block_id = ${block_id}\n`;
-    // Insert sub-block statements for styling
-    let subBlocksCode = generator.statementToCode(block, 'styling') || '';
-    // Remove all leading spaces from each line
-    subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-    code += subBlocksCode + '\n';
-
-    // Get nBins from histogramOptions, fallback to 100 if unset/blank/0
-    let nBinsVal = '100';
-    const histOptionsBlock = block.getInputTargetBlock('histogramOptions');
-    if (histOptionsBlock && histOptionsBlock.type === 'histogram_options') {
-        const userNBins = histOptionsBlock.getFieldValue('nBins');
-        // Accept only positive integers, fallback to 100 otherwise
-        nBinsVal = (userNBins && Number(userNBins) > 0) ? userNBins : '100';
-    }
-    code += 
-    `self.style_data.plot_type =${plot_type}\n` +
-    `self.app_data.x_field =${field}\n` +
-    `self.app_data.x_field_type =${field_type}\n`+
-    `self.app_data.hist_style_data = ${hist_type}\n` +
-    `self.app_data.hist_num_bins=${nBinsVal}\n`;
-    // Plot command
-    code += 'self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n';
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
-
-    return code;
-};
-
-pythonGenerator.forBlock['plot_biplot'] = function(block, generator) {
-    const fxType = generator.quote_(block.getFieldValue('fieldTypeX'));
-    const fx = generator.quote_(block.getFieldValue('fieldX'));
-    const fyType = generator.quote_(block.getFieldValue('fieldTypeY'));
-    const fy = generator.quote_(block.getFieldValue('fieldY'));
-    const plotType =  generator.quote_(block.plotType)
-    let subBlocksCode = generator.statementToCode(block, 'styling') || '';
-    subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-    let extraCode = generator.statementToCode(block, 'extras') || '';
-    extraCode = extraCode.replace(/^ +/gm, '');
-
-    let code = subBlocksCode + '\n' + extraCode + '\n';
-    code += 
-    `self.style_data.plot_type =${plotType}\n` +
-    `self.app_data.x_field =${fx}\n` +
-    `self.app_data.x_field_type =${fxType}\n`+
-    `self.app_data.y_field =${fy}\n` +
-    `self.app_data.y_field_type =${fyType}\n`;
-    code += 'self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n';
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
-    return code;
-};
-
-pythonGenerator.forBlock['plot_ternary'] = function(block, generator) {
-    const axes = ['X','Y','Z'];
-    const fields = {};
-    axes.forEach(ax => {
-        fields[`fieldType${ax}`] = generator.quote_(block.getFieldValue(`fieldType${ax}`));
-        fields[`field${ax}`] = generator.quote_(block.getFieldValue(`field${ax}`));
+    ['X', 'Y', 'Z'].forEach(axis => {
+        const ax = axis.toLowerCase();
+        code += `self.app_data.${ax}_field_type = ${q(generator, block.getFieldValue(`fieldType${axis}`))}\n`;
+        code += `self.app_data.${ax}_field = ${q(generator, block.getFieldValue(`field${axis}`))}\n`;
     });
-    const showHeatmap = block.getFieldValue('SHOW_HEATMAP') === 'TRUE';
-    let subBlocksCode = generator.statementToCode(block, 'styling') || '';
-    subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-    const plotType =  generator.quote_(block.plotType)
-    let code = subBlocksCode + '\n';
-    code += `self.style_data.plot_type = ${plotType}\n`;
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
     return code;
+}
+
+pythonGenerator.forBlock['plot_ternary'] = function (block, generator) {
+    const plotType = block.getFieldValue('SHOW_HEATMAP') === 'TRUE' ? 'heatmap' : 'scatter';
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           `self.style_data.plot_type = '${plotType}'\n` +
+           ternaryFields(block, generator) +
+           plotTail(block, generator);
 };
 
-pythonGenerator.forBlock['plot_ternary_map'] = function(block, generator) {
-    const axes = ['X','Y','Z'];
-    const fields = {};
-    axes.forEach(ax => {
-        fields[`fieldType${ax}`] = generator.quote_(block.getFieldValue(`fieldType${ax}`));
-        fields[`field${ax}`] = generator.quote_(block.getFieldValue(`field${ax}`));
-    });
-    let subBlocksCode = generator.statementToCode(block, 'styling') || '';
-    subBlocksCode = subBlocksCode.replace(/^ +/gm, '');
-
-    let code = subBlocksCode + '\n';
-    code += `self.style_data.plot_type = 'ternary_map'\n`;
-    code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `self.set_display_policy(canvas)\n`;
-    return code;
+pythonGenerator.forBlock['plot_ternary_map'] = function (block, generator) {
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           "self.style_data.plot_type = 'ternary map'\n" +
+           ternaryFields(block, generator) +
+           plotTail(block, generator);
 };
 
-/* ================================
-   Generator: Compatibility (TEC)
-   ================================ */
+/** Set app_data.ndim_list from an analyte-set key (replacing, not extending). */
+function ndimListCode(generator, key) {
+    if (!key) return 'raise RuntimeError("Choose an analyte set for the N-dim plot.")\n';
+    return `if ${q(generator, key)} not in self.app_data.ndim_list_dict:\n` +
+           `    raise RuntimeError("Unknown analyte set: " + ${q(generator, key)})\n` +
+           'self.app_data.ndim_list = []\n' +
+           `self.app_data.update_ndim_list(self.app_data.ndim_list_dict[${q(generator, key)}])\n`;
+}
+
+const REF_REQUIRED = 'if not self.ref_selected:\n' +
+    '    raise RuntimeError("Add a \'select reference value\' block before this N-dim plot.")\n';
+
 pythonGenerator.forBlock['plot_ndim'] = function (block, generator) {
-  const ndimKey        = generator.quote_(block.getFieldValue('ndimList') || '');
-  const analyteSetKey  = generator.quote_(block.getFieldValue('ndimAnalyteSet') || '');
-  const quantIdxRaw    = block.getFieldValue('ndimQuantiles') || '2';
-
-  let sub = generator.statementToCode(block, 'styling') || '';
-  sub = sub.replace(/^ +/gm, '');
-
-  const plotType = "'TEC'";
-  const block_id = generator.quote_(block.id);
-
-  let code = '';
-  code += sub + '\n';
-  code += `self.block_id = ${block_id}\n`;
-  code += `self.style_data.plot_type = ${plotType}\n`;
-
-  code += `self.app_data._ndim_analyte_set = ${analyteSetKey}\n`;
-  code += `if  self.app_data._ndim_analyte_set in self.app_data.ndim_list_dict:\n`;
-  code += `    self.app_data.update_ndim_list(self.app_data.ndim_list_dict[self.app_data._ndim_analyte_set])\n`;
-
-  // --- Apply Quantiles (new) ---
-  code += `# Quantile index used by plot_ndim -> app_data.ndim_quantile_index\n`;
-  code += `try:\n`;
-  code += `    self.app_data.ndim_quantile_index = int(${quantIdxRaw})\n`;
-  code += `except Exception:\n`;
-  code += `    self.app_data.ndim_quantile_index = 0\n`;
-
-  // Rebuild style attributes with the current data/app settings
-  code += `self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n`;
-
-  // Reference check (required by plot_ndim)
-  code += `if not self.ref_selected:\n`;
-  code += `    self.status_manager.show_message("Reference value is required above for Compatibility diagram (TEC).")\n`;
-  code += `else:\n`;
-  code += `    canvas, self.plot_info = create_plot(parent=self, data=self.data[self.app_data.sample_id], app_data=self.app_data, style_data=self.style_data)\n`;
-  code += `    self.set_display_policy(canvas)\n`;
-
-  return code;
+    const quantile = Number(block.getFieldValue('ndimQuantiles'));
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           REF_REQUIRED +
+           "self.style_data.plot_type = 'TEC'\n" +
+           ndimListCode(generator, block.getFieldValue('ndimAnalyteSet')) +
+           (Number.isFinite(quantile) ? `self.app_data.ndim_quantile_index = ${Math.round(quantile)}\n` : '') +
+           plotTail(block, generator);
 };
 
-
-/* ================================
-   Generator: Radar
-   ================================ */
 pythonGenerator.forBlock['plot_radar'] = function (block, generator) {
-    const ndimKey = generator.quote_(block.getFieldValue('ndimList') || '');
-    let sub = generator.statementToCode(block, 'styling') || '';
-    sub = sub.replace(/^ +/gm, '');
-
-    const plotType = "'Radar'";
-    const block_id = generator.quote_(block.id);
-
-    let code = '';
-    code += sub + '\n';
-    code += `self.block_id = ${block_id}\n`;
-    code += `self.style_data.plot_type = ${plotType}\n`;
-    code += `if hasattr(self.app_data, 'set_ndim_list_from_key'):\n`;
-    code += `    self.app_data.set_ndim_list_from_key(${ndimKey})\n`;
-    code += `else:\n`;
-    code += `    self.app_data.ndim_list_key = ${ndimKey}\n`;
-    code += `self.style_data.set_style_attributes(self.data[self.app_data.sample_id], self.app_data)\n`;
-
-    // Reference check (plot_ndim uses ref_data/ref_index for labels & normalization)
-    code += `if not getattr(self.app_data, 'ref_data', None) or self.app_data.ref_index is None:\n`;
-    code += `    print("Reference value is required above for Radar plot.")\n`;
-    code += `else:\n`;
-    code += `    canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-    code += `    self.set_display_policy(canvas)\n`;
-
-    return code;
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           REF_REQUIRED +
+           "self.style_data.plot_type = 'radar'\n" +
+           ndimListCode(generator, block.getFieldValue('ndimList')) +
+           plotTail(block, generator);
 };
 
-/* =========================
-   Python generators for new blocks
-   ========================= */
+/* ---------- Multidimensional ---------- */
 
-/* Utility: collapse leading spaces in generated sub-codes (keeps your style) */
-function _dedent(code) {
-  return (code || '').replace(/^ +/gm, '');
-}
-
-/* -------- 1) PCA — Basis variance -------- */
-pythonGenerator.forBlock['plot_basis_variance'] = function (block, generator) {
-  let styling = _dedent(generator.statementToCode(block, 'styling') || '');
-
-  let code = '';
-  code += styling + '\n';
-  code += `self.style_data.plot_type = 'variance'\n`;
-  code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-  code += `if canvas is not None:\n`;
-  code += `    self.set_display_policy(canvas)\n`;
-  return code;
-};
-
-/* -------- 2) PCA — Basis vectors plot -------- */
-pythonGenerator.forBlock['plot_basis_vectors_plot'] = function (block, generator) {
-  let styling = _dedent(generator.statementToCode(block, 'styling') || '');
-
-  let code = '';
-  code += styling + '\n';
-  code += `self.style_data.plot_type = 'basis vectors'\n`;
-  code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-  code += `if canvas is not None:\n`;
-  code += `    self.set_display_policy(canvas)\n`;
-  return code;
-};
-
-/* -------- 3) PCA — Basis vectors (styling container) --------
-   Note: this is a styling-chain block. It only forwards its nested styling code. */
-pythonGenerator.forBlock['style_basis_vectors'] = function (block, generator) {
-  return _dedent(generator.statementToCode(block, 'styling') || '');
-};
-
-/* -------- 4) Seed (config) -------- */
-pythonGenerator.forBlock['cfg_seed'] = function (block, generator) {
-  const seedStr = generator.quote_(block.getFieldValue('seed') || '');
-  let code = '';
-  code += `# Seed (empty => None; else try int)\n`;
-  code += `_seed_tmp = ${seedStr}\n`;
-  code += `self.app_data.seed = None if (not _seed_tmp) else int(_seed_tmp)\n`;
-
-  return code;
-};
-
-/* -------- 5) Cluster options (config; mutator-ready) -------- */
-pythonGenerator.forBlock['cfg_cluster_options'] = function (block, generator) {
-  const exponent = block.getFieldValue('exponent');
-  const distance = block.getFieldValue('distance');
-  const pcaFlag  = (block.getFieldValue('pca') === 'TRUE') ? 'True' : 'False';
-
-  // Collect custom field chain
-  let fieldsCode = generator.statementToCode(block, 'customFields') || '';
-  fieldsCode = fieldsCode.trim();
-
-  let code = '';
-  code += `self.app_data.cluster_exponent = float(${exponent})\n`;
-  code += `self.app_data.cluster_distance = "${distance}"\n`;
-  code += `self.app_data.dim_red_precondition = ${pcaFlag}\n`;
-
-  if (fieldsCode) {
-    code += `fields = [\n${fieldsCode}\n]\n`;
-    code += `self.app_data.update_field_selection(fields=fields)\n`;
-  } else {
-    code += `self.app_data.update_field_selection(fields=[])\n`;
-  }
-
-  return code;
-};
-
-/* -------- 6) PCA preconditioning (config) -------- */
-pythonGenerator.forBlock['cfg_pca_preconditioning'] = function (block, generator) {
-  const nBasis = block.getFieldValue('nBasis');
-  let code = '';
-  code += `self.app_data.n_basis = int(${nBasis})\n`;
-  return code;
-};
-
-/* -------- 7) Custom field list (config) -------- */
-pythonGenerator.forBlock['cfg_custom_field_list'] = function (block, generator) {
-  const ftype = generator.quote_(block.getFieldValue('fieldType') || '');
-  const field = generator.quote_(block.getFieldValue('field') || '');
-  let code = '';
-  code += `self.app_data.c_field_type = ${ftype}\n`;
-  code += `self.app_data.c_field = ${field}\n`;
-  return code;
-};
-
-/* -------- 8) Multidimensional — Dimensional reduction (hub) --------
-   This block sets the method and applies any custom field selections + styling.
-   Specific plots are produced by the dedicated PCA blocks. */
 pythonGenerator.forBlock['dimensional_reduction'] = function (block, generator) {
-  const method = block.getFieldValue('method'); // e.g., 'pca'
-
-  let styling = _dedent(generator.statementToCode(block, 'styling') || '');
-
-  let code = '';
-  code += `self.app_data.dim_red_method = "${method}"\n`;
-  code += `self.dimensional_reduction.compute_dim_red( data=self.data[self.app_data.sample_id], app_data=self.app_data)\n`;
-  code += `self.refresh_all_field_type_dropdowns()\n`;
-  code += styling + '\n';
-  // No direct plotting here; use basis-variance / basis-vectors / etc. blocks.
-  return code;
+    const method = block.getFieldValue('method') || 'PCA: Principal component analysis';
+    return `self.app_data.dim_red_method = ${q(generator, method)}\n` +
+           'self.dimensional_reduction.compute_dim_red(data=self.require_sample(), app_data=self.app_data)\n' +
+           'self.app_data.update_pca_flag = False\n' +
+           'self.refresh_all_field_type_dropdowns()\n';
 };
 
-/* -------- 9) Multidimensional — Clustering (entry) --------
-   Default plot is 'cluster map'. Seed/options/fields/styling chains are executed first. */
-pythonGenerator.forBlock['plot_clustering'] = function (block, generator) {
-  const method = block.getFieldValue('method'); // 'kmeans'|'fcm'|'hierarchical'
+const PCA_REQUIRED = 'if self.app_data.update_pca_flag or not self.require_sample().processed.match_attribute(\'data_type\', \'PCA score\'):\n' +
+    '    raise RuntimeError("Add a \'dimensional reduction\' block before this PCA plot.")\n';
 
-  let seed      = _dedent(generator.statementToCode(block, 'seed') || '');
-  let options   = _dedent(generator.statementToCode(block, 'options') || '');
-  let styling   = _dedent(generator.statementToCode(block, 'styling') || '');
-
-  let code = '';
-  code += `self.app_data.cluster_method = "${method}"\n`;
-  code += seed + '\n';
-  code += options + '\n';
-  code += styling + '\n';
-  code += `self.style_data.plot_type = 'cluster map'\n`;
-  code += `self.clustering.compute_clusters( data=self.data[self.app_data.sample_id], app_data=self.app_data, max_clusters=None)\n`;
-  code += `self.app_data.cluster_group_changed(self.data[self.app_data.sample_id], self.style_data)\n`;
-  code += `self.refresh_all_field_type_dropdowns()\n`;
-  code += `canvas, self.plot_info = create_plot(parent =self, data = self.data[self.app_data.sample_id], app_data =self.app_data,style_data =self.style_data)\n`;
-  code += `if canvas is not None:\n`;
-  code += `    self.set_display_policy(canvas)\n`;
-  return code;
+pythonGenerator.forBlock['plot_basis_variance'] = function (block, generator) {
+    return PCA_REQUIRED + "self.style_data.plot_type = 'variance'\n" + plotTail(block, generator);
 };
 
-/* -------- 10) Cluster performance (entry) -------- */
-pythonGenerator.forBlock['plot_cluster_performance'] = function (block, generator) {
-  const method = block.getFieldValue('method'); // e.g., 'k-means', 'fuzzy c-means', etc.
-  const maxKVal = Number(block.getFieldValue('maxClusters'));
-
-  let seed    = _dedent(generator.statementToCode(block, 'seed') || '');
-  let options = _dedent(generator.statementToCode(block, 'options') || '');
-  let styling = _dedent(generator.statementToCode(block, 'styling') || '');
-
-  let code = '';
-  code += `self.app_data.cluster_method = ${JSON.stringify(method)}\n`;
-  if (Number.isFinite(maxKVal)) {
-    code += `self.app_data.max_clusters = int(${maxKVal})\n`;
-  }
-  code += seed + '\n';
-  code += options + '\n';
-  code += styling + '\n';
-  code += `self.style_data.plot_type = 'cluster performance'\n`;
-  code += `self.clustering.compute_clusters(data=self.data[self.app_data.sample_id], app_data=self.app_data, max_clusters=self.app_data.max_clusters)\n`;
-  code += `canvas, self.plot_info = cluster_performance_plot(parent=self, data=self.data[self.app_data.sample_id], app_data=self.app_data, style_data=self.style_data)\n`;
-  code += `if canvas is not None:\n`;
-  code += `    self.set_display_policy(canvas)\n`;
-  return code;
+pythonGenerator.forBlock['plot_basis_vectors_plot'] = function (block, generator) {
+    return PCA_REQUIRED + "self.style_data.plot_type = 'basis vectors'\n" + plotTail(block, generator);
 };
 
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Export table block
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////    
-
-pythonGenerator.forBlock['export_table'] = function(block, generator) {
-  // 1) Gather any statements from sub-blocks attached to FIELDS
-  //    For example, a 'select_fields_list' block might generate code like:
-  //    "fields_data.append(...)"
-  let fieldsCode = generator.statementToCode(block, 'fields') || '';
-  if (fieldsCode != '' || fieldsCode != null) {
-    // 2) Remove leading spaces (optional, if indentation is unwanted)
-    fieldsCode = fieldsCode.replace(/^ +/gm, '');
-
-    // 3) Build final statement code
-    let code = `
-    fields_data = []
-    ${fieldsCode}
-    self.export_table(fields_data)
-    `.trimStart();
-    // Return the statement code
-    return code + '\n';
-  }
-  
-  
+// Styling container used inside PCA plots: forwards its styling chain.
+pythonGenerator.forBlock['style_basis_vectors'] = function (block, generator) {
+    return stylingCode(block, generator);
 };
 
-// generators_save_plot.js
-pythonGenerator.forBlock['save_plot'] = function(block, generator) {
-  const directory  = block.getFieldValue('DIRECTORY') || '';
-  const basename   = block.getFieldValue('BASENAME')  || 'output';
-  const saveFigure = (block.getFieldValue('SAVE_FIGURE') === 'TRUE');
-  const figType    = block.getFieldValue('FIG_TYPE')   || 'png';
-  const saveData   = (block.getFieldValue('SAVE_DATA') === 'TRUE');
-  const dataType   = block.getFieldValue('DATA_TYPE')  || 'csv';
-
-  const code =
-`
-
-__settings = {
-    'directory': '${directory}',
-    'basename': r'''${basename}''',
-    'fig_type': '${figType}',
-    'data_type': '${dataType}',
-    'save_figure': ${saveFigure ? 'True' : 'False'},
-    'save_data': ${saveData ? 'True' : 'False'},
-}
-self.io.save_plot(
-    canvas=canvas,
-    save_figure_flag=__settings['save_figure'],
-    save_data_flag=__settings['save_data'],
-    parent=self,
-    settings=__settings
-)
-`;
-  return code;
+pythonGenerator.forBlock['cfg_seed'] = function (block, generator) {
+    const seed = String(block.getFieldValue('seed') || '').trim();
+    if (!seed) return '';
+    return `self.app_data.cluster_seed = int(${q(generator, seed)})\n`;
 };
 
-
-
-////// Style blocks ////////////
-// Assuming you have a pythonGenerator object (like Blockly.Python or similar)
-// we define forBlock[...] for each new block type:
-
-/***********************************************
- * X Axis Block (Statement)
- ***********************************************/
-pythonGenerator.forBlock['x_axis'] = function(block, generator) {
-    const rawXLabel = block.getFieldValue('xLabel');
-    const xLabel = rawXLabel ? generator.quote_(rawXLabel) : null;
-    const xLimMin = block.getFieldValue('xLimMin') || 'None';
-    const xLimMax = block.getFieldValue('xLimMax') || 'None';
-    const rawXScale = block.getFieldValue('xScaleDropdown');
-    const xScale = rawXScale ? generator.quote_(rawXScale) : null;
-
-    const codeLines = [];
-    if (xLabel) codeLines.push(`self.xlabel = ${xLabel}`);
-    if (xLimMin !== 'None' || xLimMax !== 'None') codeLines.push(`self.xlim = [${xLimMin}, ${xLimMax}]`);
-    if (xScale) codeLines.push(`self.xscale = ${xScale}`);
-
-    if (codeLines.length === 0) return '# x_axis block: no fields set\n';
-    return '# x_axis block\n' + codeLines.join('\n') + '\n';
-};
-  
-  
-  /***********************************************
-   * Y Axis Block (Statement)
-   ***********************************************/
-
-  
-pythonGenerator.forBlock['y_axis'] = function(block, generator) {
-    const rawYLabel = block.getFieldValue('yLabel');
-    const yLabel = rawYLabel ? generator.quote_(rawYLabel) : null;
-    const yLimMin = block.getFieldValue('yLimMin') || 'None';
-    const yLimMax = block.getFieldValue('yLimMax') || 'None';
-    const rawYScale = block.getFieldValue('yScaleDropdown');
-    const yScale = rawYScale ? generator.quote_(rawYScale) : null;
-
-    const codeLines = [];
-    if (yLabel)    codeLines.push(`self.ylabel = ${yLabel}`);
-    if (yLimMin !== 'None' || yLimMax !== 'None')
-        codeLines.push(`self.ylim = [${yLimMin}, ${yLimMax}]`);
-    if (yScale)    codeLines.push(`self.yscale = ${yScale}`);
-
-    if (codeLines.length === 0) {
-        return '# y_axis block: no fields set\n';
-    }
-
-    let code = '# y_axis block\n';
-    code += codeLines.join('\n') + '\n';
+pythonGenerator.forBlock['cfg_cluster_options'] = function (block, generator) {
+    const exponent = Number(block.getFieldValue('exponent'));
+    const distance = block.getFieldValue('distance');
+    const pca = block.getFieldValue('pca') === 'TRUE' ? 'True' : 'False';
+    const fields = dedent(generator.statementToCode(block, 'customFields') || '').replace(/\n/g, ' ').trim();
+    let code = '';
+    if (Number.isFinite(exponent)) code += `self.app_data.cluster_exponent = float(${exponent})\n`;
+    if (distance) code += `self.app_data.cluster_distance = ${q(generator, distance)}\n`;
+    code += `self.app_data.dim_red_precondition = ${pca}\n`;
+    // Only change the field selection when a custom list was given
+    if (fields) code += `self.app_data.update_field_selection(fields=[${fields}])\n`;
     return code;
 };
 
-  
-  
-  /***********************************************
-   * Z Axis, C Axis, etc.
-   ***********************************************/
-  // Repeat the same pattern, each updating `style_dict` if you want them all in "Axes"
-  // or separate them if c_axis is conceptually different.
-pythonGenerator.forBlock['z_axis'] = function(block, generator) {
-    const rawZLabel = block.getFieldValue('zLabel');
-    const zLabel = rawZLabel ? generator.quote_(rawZLabel) : null;
-    const zLimMin = block.getFieldValue('zLimMin') || 'None';
-    const zLimMax = block.getFieldValue('zLimMax') || 'None';
-    const rawZScale = block.getFieldValue('zScaleDropdown');
-    const zScale = rawZScale ? generator.quote_(rawZScale) : null;
-
-    const codeLines = [];
-    if (zLabel) codeLines.push(`self.zlabel = ${zLabel}`);
-    if (zLimMin !== 'None' || zLimMax !== 'None') codeLines.push(`self.zlim = [${zLimMin}, ${zLimMax}]`);
-    if (zScale) codeLines.push(`self.zscale = ${zScale}`);
-
-    if (codeLines.length === 0) return '# z_axis block: no fields set\n';
-    return '# z_axis block\n' + codeLines.join('\n') + '\n';
+pythonGenerator.forBlock['cfg_pca_preconditioning'] = function (block, generator) {
+    const nBasis = Number(block.getFieldValue('nBasis'));
+    if (!Number.isFinite(nBasis)) return '';
+    return `self.app_data.num_basis_for_precondition = int(${Math.round(nBasis)})\n`;
 };
 
-  
-pythonGenerator.forBlock['c_axis'] = function(block, generator) {
-    const rawCLabel = block.getFieldValue('cLabel');
-    const cLabel = rawCLabel ? generator.quote_(rawCLabel) : null;
-    const cLimMin = block.getFieldValue('cLimMin') || 'None';
-    const cLimMax = block.getFieldValue('cLimMax') || 'None';
-    const rawCScale = block.getFieldValue('cScaleDropdown');
-    const cScale = rawCScale ? generator.quote_(rawCScale) : null;
+function clusterSetup(block, generator) {
+    return stylingCode(block, generator, 'seed') + stylingCode(block, generator, 'options');
+}
 
-    const codeLines = [];
-    if (cLabel) codeLines.push(`self.clabel = ${cLabel}`);
-    if (cLimMin !== 'None' || cLimMax !== 'None') codeLines.push(`self.clim = [${cLimMin}, ${cLimMax}]`);
-    if (cScale) codeLines.push(`self.cscale = ${cScale}`);
-
-    if (codeLines.length === 0) return '# c_axis block: no fields set\n';
-    return '# c_axis block\n' + codeLines.join('\n') + '\n';
+pythonGenerator.forBlock['plot_clustering'] = function (block, generator) {
+    const method = block.getFieldValue('method');
+    if (!method) return 'raise RuntimeError("Clustering block: choose a method.")\n';
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           `self.app_data.cluster_method = ${q(generator, method)}\n` +
+           clusterSetup(block, generator) +
+           'self.clustering.compute_clusters(data=self.require_sample(), app_data=self.app_data, max_clusters=None)\n' +
+           'self.app_data.cluster_group_changed(self.require_sample(), self.style_data)\n' +
+           'self.refresh_all_field_type_dropdowns()\n' +
+           "self.style_data.plot_type = 'cluster map'\n" +
+           "self.app_data.c_field_type = 'Cluster'\n" +
+           'self.app_data.c_field = self.app_data.cluster_method\n' +
+           plotTail(block, generator);
 };
 
-  
-  
-  /***********************************************
-   * Font Block => style_dict
-   ***********************************************/
-  
-pythonGenerator.forBlock['font'] = function(block, generator) {
-    const rawFont = block.getFieldValue('font');
-    const font = rawFont ? generator.quote_(rawFont) : null;
-    const rawFontSize = block.getFieldValue('fontSize');
-    const fontSize = rawFontSize ? rawFontSize : 'None';
-
-    const codeLines = [];
-    if (font) codeLines.push(`self.font = ${font}`);
-    if (fontSize !== 'None') codeLines.push(`self.font_size = ${fontSize}`);
-
-    if (codeLines.length === 0) return '# font block: no fields set\n';
-    return '# font block\n' + codeLines.join('\n') + '\n';
-};
-  
-  
-  /***********************************************
-   * Tick Direction => maybe in Axes
-   ***********************************************/
-pythonGenerator.forBlock['tick_direction'] = function(block, generator) {
-    const rawTickDir = block.getFieldValue('tickDirectionDropdown');
-    const tickDir = rawTickDir ? generator.quote_(rawTickDir) : null;
-
-    if (!tickDir) return '# tick_direction block: no fields set\n';
-    return '# tick_direction block\nself.tick_dir = ' + tickDir + '\n';
-};
-  
-  
-  /***********************************************
-   * Aspect Ratio => also Axes
-   ***********************************************/
-pythonGenerator.forBlock['aspect_ratio'] = function(block, generator) {
-    const rawAspect = block.getFieldValue('aspectRatio') || '';
-    const aspectRatio = rawAspect ? rawAspect : 'None';
-
-    if ((!rawAspect || rawAspect.trim() === '')) return '# aspect_ratio block: no fields set\n';
-    return '# aspect_ratio block\nself.aspect_ratio = ' + aspectRatio + '\n';
-};
-  
-  
-  /***********************************************
-   * Coloring => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['colormap'] = function(block, generator) {
-    const cm = block.getFieldValue('colormap');
-    const rawCM = cm ? generator.quote_(cm) : null;
-    const reverse = block.getFieldValue('reverse') === 'TRUE';
-    const directionVal = block.getFieldValue('direction');
-    const direction = directionVal ? generator.quote_(directionVal) : null;
-
-    const codeLines = [];
-    if (rawCM) codeLines.push(`self.cmap = ${rawCM}`);
-    if (reverse) codeLines.push('self.cbar_reverse = True');
-    if (direction) codeLines.push(`self.cbar_dir = ${direction}`);
-
-    if (codeLines.length === 0) return '# colormap block: no fields set\n';
-    return '# colormap block\n' + codeLines.join('\n') + '\n';
-};
-  
-  
-  /***********************************************
-   * Add Scale => style_dict or maybe Axes? 
-   ***********************************************/
-pythonGenerator.forBlock['add_scale'] = function(block, generator) {
-    const rawScaleColor = block.getFieldValue('scaleColor');
-    const scaleColor = rawScaleColor ? generator.quote_(rawScaleColor) : null;
-    const rawScaleUnits = block.getFieldValue('scaleUnits');
-    const scaleUnits = rawScaleUnits ? generator.quote_(rawScaleUnits) : null;
-    const scaleLength = block.getFieldValue('scaleLength') || 'None';
-    const rawScaleDir = block.getFieldValue('scaleDirection');
-    const scaleDirection = rawScaleDir ? generator.quote_(rawScaleDir) : null;
-
-    const codeLines = [];
-    if (scaleColor) codeLines.push(`self.overlay_color = ${scaleColor}`);
-    if (scaleUnits) codeLines.push(`self.scale_units = ${scaleUnits}`);
-    if (scaleLength !== 'None') codeLines.push(`self.scale_length = ${scaleLength}`);
-    if (scaleDirection) codeLines.push(`self.scale_dir = ${scaleDirection}`);
-
-    if (codeLines.length === 0) return '# add_scale block: no fields set\n';
-    return '# add_scale block\n' + codeLines.join('\n') + '\n';
-};
-  
-  
-  /***********************************************
-   * Marker Properties => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['marker_properties'] = function(block, generator) {
-    const rawSymbol = block.getFieldValue('markerSymbol');
-    const markerSymbol = rawSymbol ? generator.quote_(rawSymbol) : null;
-    const markerSize = block.getFieldValue('markerSize') || 'None';
-    const rawColor = block.getFieldValue('markerColor');
-    const markerColor = rawColor ? generator.quote_(rawColor) : null;
-
-    const codeLines = [];
-    if (markerSymbol) codeLines.push(`self.marker = ${markerSymbol}`);
-    if (markerSize !== 'None') codeLines.push(`self.marker_size = ${markerSize}`);
-    if (markerColor) codeLines.push(`self.marker_color = ${markerColor}`);
-
-    if (codeLines.length === 0) return '# marker_properties block: no fields set\n';
-    return '# marker_properties block\n' + codeLines.join('\n') + '\n';
-};
-  
-  /***********************************************
-   * transparency => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['transparency'] = function(block, generator) {
-    const transparency = block.getFieldValue('transparency') || 'None';
-
-    if (!transparency || transparency === 'None') return '# transparency block: no fields set\n';
-    return '# transparency block\nself.marker_alpha = ' + transparency + '\n';
+pythonGenerator.forBlock['plot_cluster_performance'] = function (block, generator) {
+    const method = block.getFieldValue('method');
+    const maxK = Number(block.getFieldValue('maxClusters'));
+    if (!method) return 'raise RuntimeError("Cluster performance block: choose a method.")\n';
+    return `self.block_id = ${q(generator, block.id)}\n` +
+           `self.app_data.cluster_method = ${q(generator, method)}\n` +
+           (Number.isFinite(maxK) ? `self.app_data.max_clusters = int(${Math.round(maxK)})\n` : '') +
+           clusterSetup(block, generator) +
+           'self.clustering.compute_clusters(data=self.require_sample(), app_data=self.app_data, max_clusters=self.app_data.max_clusters)\n' +
+           "self.style_data.plot_type = 'cluster performance'\n" +
+           plotTail(block, generator, 'cluster_performance_plot');
 };
 
+/* ---------- Style blocks (overrides only; see isStyleOverride) ---------- */
 
+pythonGenerator.forBlock['x_axis'] = (block, g) => styleLines(block, g,
+    [['xLabel', 'xlabel'], [['xLimMin', 'xLimMax'], 'xlim'], ['xScaleDropdown', 'xscale']], 'x axis');
+pythonGenerator.forBlock['y_axis'] = (block, g) => styleLines(block, g,
+    [['yLabel', 'ylabel'], [['yLimMin', 'yLimMax'], 'ylim'], ['yScaleDropdown', 'yscale']], 'y axis');
+pythonGenerator.forBlock['z_axis'] = (block, g) => styleLines(block, g,
+    [['zLabel', 'zlabel'], [['zLimMin', 'zLimMax'], 'zlim'], ['zScaleDropdown', 'zscale']], 'z axis');
+pythonGenerator.forBlock['c_axis'] = (block, g) => styleLines(block, g,
+    [['cLabel', 'clabel'], [['cLimMin', 'cLimMax'], 'clim'], ['cScaleDropdown', 'cscale']], 'colorbar axis');
+pythonGenerator.forBlock['font'] = (block, g) => styleLines(block, g,
+    [['font', 'font'], ['fontSize', 'font_size']], 'font');
+pythonGenerator.forBlock['tick_direction'] = (block, g) => styleLines(block, g,
+    [['tickDirectionDropdown', 'tick_dir']], 'tick direction');
+pythonGenerator.forBlock['aspect_ratio'] = (block, g) => styleLines(block, g,
+    [['aspectRatio', 'aspect_ratio']], 'aspect ratio');
+pythonGenerator.forBlock['add_scale'] = (block, g) => styleLines(block, g,
+    [['scaleColor', 'overlay_color'], ['scaleLength', 'scale_length'], ['scaleDirection', 'scale_dir']], 'scale bar');
+pythonGenerator.forBlock['marker_properties'] = (block, g) => styleLines(block, g,
+    [['markerSymbol', 'marker'], ['markerSize', 'marker_size'], ['markerColor', 'marker_color']], 'markers');
+pythonGenerator.forBlock['transparency'] = (block, g) => styleLines(block, g,
+    [['transparency', 'marker_alpha']], 'transparency');
+pythonGenerator.forBlock['line_properties'] = (block, g) => styleLines(block, g,
+    [['lineWidth', 'line_width'], ['lineColor', 'line_color']], 'lines');
+pythonGenerator.forBlock['colormap'] = (block, g) => styleLines(block, g,
+    [['colormap', 'cmap'], ['reverse', 'cbar_reverse'], ['direction', 'cbar_dir']], 'colormap');
+pythonGenerator.forBlock['show_mass'] = (block, g) => styleLines(block, g,
+    [['showMass', 'show_mass']], 'show mass');
 
-  /***********************************************
-   * Line Properties => style_dict or a separate lines_dict
-   ***********************************************/
-pythonGenerator.forBlock['line_properties'] = function(block, generator) {
-    const lineWidth = block.getFieldValue('lineWidth') || 'None';
-    const rawLineColor = block.getFieldValue('lineColor');
-    const lineColor = rawLineColor ? generator.quote_(rawLineColor) : null;
-
-    const codeLines = [];
-    if (lineWidth !== 'None') codeLines.push(`self.line_width = ${lineWidth}`);
-    if (lineColor) codeLines.push(`self.line_color = ${lineColor}`);
-
-    if (codeLines.length === 0) return '# line_properties block: no fields set\n';
-    return '# line_properties block\n' + codeLines.join('\n') + '\n';
-};
-  
-  
-  /***********************************************
-   * Color Field => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['color_field'] = function(block, generator) {
-    const rawFieldType = block.getFieldValue('fieldType');
-    const fieldType = rawFieldType ? generator.quote_(rawFieldType) : null;
-    const rawField = block.getFieldValue('field');
-    const field = rawField ? generator.quote_(rawField) : null;
-
-    const codeLines = [];
-    if (fieldType) codeLines.push(`self.app_data.c_field_type = ${fieldType}`); // or self.yfield_type or self.cfield_type as per usage
-    if (field) codeLines.push(`self.app_data.c_field = ${field}`);              // see note below
-
-    if (codeLines.length === 0) return '# color_field block: no fields set\n';
-    return '# color_field block\n' + codeLines.join('\n') + '\n';
-};
-// NOTE: You may want to split into xfield/yfield/cfield based on context, as per your attribute design.
-
-  
-  
-  /***********************************************
-   * Colormap => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['show_mass'] = function(block, generator) {
-    const showMass = block.getFieldValue('showMass') === 'TRUE';
-
-    if (!showMass) return '# show_mass block: user disabled\n';
-    return '# show_mass block\nself.show_mass = True\n';
-};
-  
-  
-  /***********************************************
-   * Show Mass => style_dict or style_dict or up to you
-   ***********************************************/
-pythonGenerator.forBlock['show_mass'] = function(block, generator) {
-    const showMass = block.getFieldValue('showMass') === 'TRUE';
-
-    if (!showMass) return '# show_mass block: user disabled\n';
-    return '# show_mass block\nself.show_mass = True\n';
+pythonGenerator.forBlock['color_field'] = function (block, generator) {
+    if (!isStyleOverride(block, 'field')) return '';
+    return '# color field\n' +
+           `self.app_data.c_field_type = ${q(generator, block.getFieldValue('fieldType'))}\n` +
+           `self.app_data.c_field = ${q(generator, block.getFieldValue('field'))}\n`;
 };
 
-  
-  
-  /***********************************************
-   * Color By Cluster => style_dict
-   ***********************************************/
-pythonGenerator.forBlock['color_by_cluster'] = function(block, generator) {
-    const rawCluster = block.getFieldValue('clusterType');
-    const clusterType = rawCluster ? generator.quote_(rawCluster) : null;
-
-    if (!clusterType) return '# color_by_cluster block: no fields set\n';
-    return '# color_by_cluster block\nself.cluster_type = ' + clusterType + '\n';
+pythonGenerator.forBlock['color_by_cluster'] = function (block, generator) {
+    if (!isStyleOverride(block, 'clusterType')) return '';
+    return '# color by cluster\n' +
+           "self.app_data.c_field_type = 'Cluster'\n" +
+           `self.app_data.c_field = ${q(generator, block.getFieldValue('clusterType'))}\n`;
 };
 
-  
-
-
-
-pythonGenerator.forBlock['styles'] = function(block, generator) {
-    // Retrieve code for each connected sub-block, default to an empty object if not connected
-    var axisAndLabelsCode = generator.valueToCode(block, 'axis_and_labels', Order.NONE);
-    var annotAndScaleCode = generator.valueToCode(block, 'annot_and_scale', Order.NONE);
-    var marksAndLinesCode = generator.valueToCode(block, 'markers_and_lines', Order.NONE);
-    var coloringCode = generator.valueToCode(block, 'coloring', Order.NONE);
-
-    // Construct the style dictionary with only non-empty entries
-    var styleDict = [];
-    if (axisAndLabelsCode && axisAndLabelsCode !== '{}') styleDict.push(`"Axes": ${axisAndLabelsCode}`);
-    if (annotAndScaleCode && annotAndScaleCode !== '{}') styleDict.push(`"Text": ${annotAndScaleCode}`);
-    if (marksAndLinesCode && marksAndLinesCode !== '{}') styleDict.push(`"Markers": ${marksAndLinesCode}`);
-    if (coloringCode && coloringCode !== '{}') styleDict.push(`"Colors": ${coloringCode}`);
-
-    // Assemble the dictionary as a string, ensuring only non-empty values are included
-    var code = `{${styleDict.join(', ')}}`;
-    
-    return [code, Order.ATOMIC];
+pythonGenerator.forBlock['color_select'] = function (block, generator) {
+    return [q(generator, block.getFieldValue('colorPicker')), Order.ATOMIC];
 };
 
-
-
-
-pythonGenerator.forBlock['axis_and_labels'] = function(block, generator) {
-    const xLabel = generator.quote_(block.getFieldValue('xLabel'));
-    const xLimMin = block.getFieldValue('xLimMin');
-    const xLimMax = block.getFieldValue('xLimMax');
-    const xScale = generator.quote_(block.getFieldValue('xScaleDropdown'));
-    const yLabel = generator.quote_(block.getFieldValue('yLabel'));
-    const yLimMin = block.getFieldValue('yLimMin');
-    const yLimMax = block.getFieldValue('yLimMax');
-    const yScale = generator.quote_(block.getFieldValue('yScaleDropdown'));
-    const zLabel = generator.quote_(block.getFieldValue('zLabel'));
-    const tickDirection = generator.quote_(block.getFieldValue('tickDirectionDropdown'));
-
-    const code = `
-{
-    "XLabel": ${xLabel},
-    "XLim": [${xLimMin}, ${xLimMax}],
-    "XScale": ${xScale},
-    "YLabel": ${yLabel},
-    "YLim": [${yLimMin}, ${yLimMax}],
-    "YScale": ${yScale},
-    "ZLabel": ${zLabel},
-    "TickDir": ${tickDirection}
-}`;
-    return [code, Order.ATOMIC];
+// Retired from the toolbox; kept so older workflow files still generate code.
+pythonGenerator.forBlock['modify_styles'] = function (block, generator) {
+    return stylingCode(block, generator, 'STACK');
 };
 
-pythonGenerator.forBlock['annot_and_scale'] = function(block, generator) {
-    const scaleDirection = generator.quote_(block.getFieldValue('scaleDirection'));
-    const scaleLocation = generator.quote_(block.getFieldValue('scaleLocation'));
-    const scaleLength = block.getFieldValue('scaleLength') || 'None';
-    const overlayColor = generator.quote_(block.getFieldValue('overlayColor'));
-    const font = generator.quote_(block.getFieldValue('font'));
-    const fontSize = block.getFieldValue('fontSize');
-    const showMass = block.getFieldValue('showMass') === 'TRUE';
-
-    const code = `
-{
-    "Direction": ${scaleDirection},
-    "Location": ${scaleLocation},
-    "Length": ${scaleLength},
-    "OverlayColor": ${overlayColor},
-    "Font": ${font},
-    "FontSize": ${fontSize},
-    "ShowMass": ${showMass}
-}`;
-    return [code,Order.ATOMIC];
+pythonGenerator.forBlock['profiling'] = function () {
+    return 'raise RuntimeError("The Profiling block is not supported in workflows yet; remove it to run this workflow.")\n';
 };
-
-pythonGenerator.forBlock['marks_and_lines'] = function(block, generator) {
-    const symbol = generator.quote_(block.getFieldValue('symbol'));
-    const size = block.getFieldValue('size');
-    const transparency = block.getFieldValue('transparency');
-    const lineWidth = generator.quote_(block.getFieldValue('lineWidth'));
-    const lineColor = generator.quote_(block.getFieldValue('lineColor'));
-    const lengthMultiplier = block.getFieldValue('lengthMultiplier');
-
-    const code = `
-{
-    "Symbol": ${symbol},
-    "Size": ${size},
-    "Alpha": ${transparency},
-    "LineWidth": ${lineWidth},
-    "Color": ${lineColor},
-    "Multiplier": ${lengthMultiplier}
-}`;
-    return [code, Order.ATOMIC];
-};
-
-pythonGenerator.forBlock['coloring'] = function(block, generator) {
-    const colorByField = generator.quote_(block.getFieldValue('colorByField'));
-    const field = generator.quote_(block.getFieldValue('field'));
-    const resolution = block.getFieldValue('resolution');
-    const colormap = generator.quote_(block.getFieldValue('colormap'));
-    const reverse = block.getFieldValue('reverse') === 'TRUE';
-    const scale = generator.quote_(block.getFieldValue('scale'));
-    const cLimMin = block.getFieldValue('cLimMin');
-    const cLimMax = block.getFieldValue('cLimMax');
-    const cBarLabel = generator.quote_(block.getFieldValue('cBarLabel'));
-    const cBarDirection = generator.quote_(block.getFieldValue('cBarDirection'));
-
-    const code = `
-{
-    "ColorByField": ${colorByField},
-    "Field": ${field},
-    "Resolution": ${resolution},
-    "Colormap": ${colormap},
-    "Reverse": ${reverse},
-    "Scale": ${scale},
-    "CLim": [${cLimMin}, ${cLimMax}],
-    "CBarLabel": ${cBarLabel},
-    "CBarDirection": ${cBarDirection}
-}`;
-    return [code, Order.ATOMIC];
-};
-

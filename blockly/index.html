@@ -3,10 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Blockly Demo</title>
+    <title>LaME Workflow</title>
+    <style>
+        html, body { height: 100%; margin: 0; overflow: hidden; }
+        #blocklyDiv { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+    </style>
 </head>
 <body>
-    <div id="blocklyDiv" style="height: 1024px; width: 100%;"></div>
+    <div id="blocklyDiv"></div>
     <xml id="toolbox" style="display: none">
         <!-- Global Settings -->
         <category name="Global Settings" colour="360">
@@ -36,9 +40,6 @@
             <block type="select_outlier_method"></block> 
             <block type="neg_handling_method"></block> 
         </category>
-        <!-- Image Processing -->
-        <category name="Image Processing" colour="260">
-        </category>
         <!-- Plot Category -->
         <category name="Plot" colour="285">
             <block type="plot_map"></block> 
@@ -54,8 +55,6 @@
             <sep gap="8"></sep>
             <block type="plot_basis_variance"></block>
             <block type="plot_basis_vectors_plot"></block>
-            <sep gap="8"></sep>
-            <block type="profiling"></block>
         </category>
         <category name="Multidimensional" colour="200">
             <block type="dimensional_reduction"></block>
@@ -69,7 +68,6 @@
 
         <!-- Style Category -->
         <category name="Style" colour="300">
-            <block type="modify_styles"></block>
             <block type="x_axis"></block>
             <block type="y_axis"></block>
             <block type="z_axis"></block>
@@ -108,7 +106,7 @@
             <block type="math_number"></block>
             <block type="math_arithmetic"></block>
         </category>
-        <!-- Text -->ik
+        <!-- Text -->
         <category name="Text" colour="260">
             <block type="text"></block>
             <block type="text_print"></block>

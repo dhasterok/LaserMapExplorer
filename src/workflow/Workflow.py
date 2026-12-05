@@ -5,14 +5,18 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebChannel import QWebChannel
-from PyQt6.QtGui import QIcon, QAction, QFont, QSyntaxHighlighter, QTextCharFormat, QColor, QFont, QTextFormat, QPainter
+from PyQt6.QtGui import QIcon, QAction, QFont, QSyntaxHighlighter, QTextCharFormat, QColor, QTextFormat, QPainter, QPalette, QGuiApplication
 from PyQt6.QtCore import pyqtSlot, Qt, QObject, QUrl, QFile, QIODevice, QSize, QRegularExpression, QRect
 from lame_core.config import BASEDIR
 from lame_core.CustomWidgets import CustomDockWidget, CustomAction
 import numpy as np
 from src.workflow.BlocklyModules import LameBlockly
+from src.workflow import WorkflowFile
 from src.control.Logger import log
-os.environ["QTWEBENGINE_REMOTE_DEBUGGING"]="9222" #uncomment to debug in chrome  
+# Chrome DevTools for the Blockly page are opt-in: set LAME_BLOCKLY_DEBUG=1
+# before starting LaME, then browse to http://127.0.0.1:9222.
+if os.environ.get("LAME_BLOCKLY_DEBUG"):
+    os.environ.setdefault("QTWEBENGINE_REMOTE_DEBUGGING", "9222")
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu"
 
 class BlocklyBridge(QObject):
@@ -61,7 +65,7 @@ class BlocklyBridge(QObject):
         code : str
             Python source code to execute.
         """
-        self.lame_blockly.execute_code(self.output_text_edit, code)
+        self.lame_blockly.run(self.output_text_edit, code)
 
     @pyqtSlot(str, result=str)
     def invokeSetStyleWidgets(self, arg_json):
@@ -77,8 +81,16 @@ class BlocklyBridge(QObject):
         str
             JSON string of the current style dict (NumPy types converted).
         """
-        """arg_json: JSON string with keys like plot_type, c_field, c_field_type, etc."""
-        if arg_json !='':
+        try:
+            return self._set_style_widgets(arg_json)
+        except Exception as e:
+            log(f"invokeSetStyleWidgets failed: {e}", prefix="Warning")
+            return json.dumps({})
+
+    def _set_style_widgets(self, arg_json):
+        """Body of `invokeSetStyleWidgets`; may raise (e.g. no sample loaded)."""
+        lb = self.lame_blockly
+        if arg_json and lb.app_data.sample_id in lb.data:
             args = json.loads(arg_json)
             
             # Update app_data and plot_style based on dictionary
@@ -124,7 +136,11 @@ class BlocklyBridge(QObject):
         float
             Suggested histogram range scalar (implementation-specific).
         """
-        return self.lame_blockly.histogram_get_range(fieldType, field, hist_type, n_bins)
+        try:
+            return float(self.lame_blockly.histogram_get_range(fieldType, field, hist_type, n_bins) or 0.0)
+        except Exception as e:
+            log(f"getHistogramRange failed: {e}", prefix="Warning")
+            return 0.0
     
     @pyqtSlot(str, result=list)
     def getFieldList(self, field_type):
@@ -140,7 +156,13 @@ class BlocklyBridge(QObject):
         list
             List of field names.
         """
-        return self.lame_blockly.app_data.get_field_list(field_type)
+        try:
+            if self.lame_blockly.app_data.sample_id not in self.lame_blockly.data:
+                return []
+            return list(self.lame_blockly.app_data.get_field_list(field_type) or [])
+        except Exception as e:
+            log(f"getFieldList({field_type!r}) failed: {e}", prefix="Warning")
+            return []
     
     @pyqtSlot(str,str, result=list)
     def getFieldTypeList(self, ax, plot_type):
@@ -158,8 +180,15 @@ class BlocklyBridge(QObject):
         list
             Supported field types for the given axis/plot combination.
         """
-        self.lame_blockly.style_data.plot_type = plot_type
-        return self.lame_blockly.app_data.get_field_type_list(ax, self.lame_blockly.style_data)
+        lb = self.lame_blockly
+        try:
+            if lb.app_data.sample_id not in lb.data or plot_type not in lb.style_data.style_dict:
+                return []
+            lb.style_data.plot_type = plot_type
+            return list(lb.app_data.get_field_type_list(ax, lb.style_data) or [])
+        except Exception as e:
+            log(f"getFieldTypeList({ax!r}, {plot_type!r}) failed: {e}", prefix="Warning")
+            return []
 
     @pyqtSlot(result=str)
     def getBaseDir(self):
@@ -170,7 +199,7 @@ class BlocklyBridge(QObject):
         str
             Base directory path.
         """
-        return BASEDIR
+        return str(BASEDIR)
     
     @pyqtSlot(result=list)
     def getRefValueList(self):
@@ -295,9 +324,9 @@ class BlocklyBridge(QObject):
         """
         dx =0
         dy = 0
-        if self.lame_blockly.app_data.sample_id:
-            dx = self.lame_blockly.data[self.lame_blockly.app_data.sample_id].dx
-            dy = self.lame_blockly.data[self.lame_blockly.app_data.sample_id].dy
+        data = self.lame_blockly.data.get(self.lame_blockly.app_data.sample_id)
+        if data is not None:
+            dx, dy = float(data.dx), float(data.dy)
         return [dx, dy]
     
     # -------- Clustering defaults / helpers --------
@@ -485,8 +514,10 @@ class BlocklyBridge(QObject):
         """ Recursively convert NumPy types to Python native types. """
         if isinstance(obj, dict):
             return {key: self.convert_numpy_types(value) for key, value in obj.items()}
-        elif isinstance(obj, list):
+        elif isinstance(obj, (list, tuple)):
             return [self.convert_numpy_types(element) for element in obj]
+        elif isinstance(obj, np.bool_):
+            return bool(obj)
         elif isinstance(obj, np.integer):
             return int(obj)
         elif isinstance(obj, np.floating):
@@ -641,9 +672,6 @@ class Workflow(CustomDockWidget):
         self.splitter.setStretchFactor(1, 1)
         dock_layout.addWidget(self.splitter)
 
-        # Connect resize event
-        main_window.resizeEvent = self.handleResizeEvent
-
         # Set layout to the container
         container.setLayout(dock_layout)
         self.setWidget(container)
@@ -666,7 +694,61 @@ class Workflow(CustomDockWidget):
         # disk whether or not this dock exists, so opening the dock should show
         # whatever's already been captured rather than starting from a blank
         # workspace.
-        self.web_view.loadFinished.connect(lambda ok: self.reload_active_file() if ok else None)
+        self._page_ready = False
+        self.web_view.loadFinished.connect(self._on_load_finished)
+
+    def _on_load_finished(self, ok):
+        """Mark the Blockly page ready and show the active workflow file."""
+        self._page_ready = bool(ok)
+        if ok:
+            self.reload_active_file()
+
+    def is_ready(self):
+        """Whether the Blockly page has loaded, so its JS functions can be called.
+
+        Returns
+        -------
+        bool
+        """
+        return self._page_ready
+
+    def append_captured_block(self, block_state, data_dir=None):
+        """Append a captured action's block to the live workspace.
+
+        Mirrors `WorkflowFile.append_block` in the browser (see
+        ``appendCapturedBlock`` in blockly/src/app.js): the block is chained
+        under the main stack, and an empty workspace starts with a
+        ``load_directory`` block for `data_dir`.
+
+        Parameters
+        ----------
+        block_state : dict
+            ``{'type': ..., 'fields': {...}}`` from `ActionRecorder.build_block_state`.
+        data_dir : str or Path, optional
+            Directory of the captured sample's data.
+        """
+        dir_arg = json.dumps(str(data_dir)) if data_dir else 'null'
+        self.web_view.page().runJavaScript(
+            f"appendCapturedBlock({json.dumps(json.dumps(block_state))}, {dir_arg})"
+        )
+
+    def write_active_file(self):
+        """Write the live workspace to the project's active workflow file.
+
+        Keeps the file's non-Blockly content (e.g. ``snapshots``).
+        """
+        path = self.main_window.app_data.active_workflow_file
+        if path is None:
+            return
+
+        def _write(state_str):
+            if not state_str:
+                return
+            payload = WorkflowFile.load_workflow_file(path)
+            payload['blockly_state'] = json.loads(state_str)
+            WorkflowFile.save_workflow_file(path, payload)
+
+        self.web_view.page().runJavaScript("getWorkspaceStateJSON()", _write)
 
     def reload_active_file(self):
         """Reload the project's active workflow file into the live Blockly workspace.
@@ -688,22 +770,15 @@ class Workflow(CustomDockWidget):
         self.web_view.page().runJavaScript(f"loadWorkspaceStateJSON({json.dumps(state_str)})")
 
     def run_workflow(self):
-        """Execute the workflow, wrapped in a live `.rst` report session.
+        """Execute the generated code of the whole workspace from a clean state.
 
-        If `main_window.report_writer` is available, a report session spans the
-        run: it appends one entry per recorded action (filters, analyte-list
-        changes, figures, clustering/PCA results) to the sample's Notes dock as
-        the generated code executes, then compiles the notes to PDF once the
-        run completes.
+        The execution context is reset first (`LameBlockly.reset`), so every
+        run reloads its data and starts from default settings. Runs inside a
+        report session (see `LameBlockly.run`), so a workflow with a "Record
+        notes" block appends its steps to the Notes dock.
         """
-        report_writer = getattr(self.main_window, 'report_writer', None)
-        if report_writer:
-            report_writer.start_session()
-        try:
-            self.bridge.lame_blockly.execute_code(self.output_text_edit)
-        finally:
-            if report_writer:
-                report_writer.end_session()
+        self.bridge.lame_blockly.reset()
+        self.bridge.lame_blockly.run(self.output_text_edit)
 
     def save_workflow(self):
         """Save the current Blockly workspace to a JSON workflow file.
@@ -726,10 +801,12 @@ class Workflow(CustomDockWidget):
             except (TypeError, ValueError):
                 self.statusLabel.setText("Save failed: invalid workspace state.")
                 return
-            payload = {"lame_workflow_version": 1, "blockly_state": blockly_state}
-            with open(path, "w") as f:
-                json.dump(payload, f, indent=2)
-            self.main_window.app_data.active_workflow_file = Path(path)
+            # keep the source file's snapshots when saving it (or a copy of it)
+            source = self.main_window.app_data.active_workflow_file
+            payload = WorkflowFile.load_workflow_file(source) if source else WorkflowFile.new_workflow_payload()
+            payload["blockly_state"] = blockly_state
+            WorkflowFile.save_workflow_file(path, payload)
+            self.main_window.set_active_workflow_file(path, reload=False)
             self.statusLabel.setText(f"Saved: {path}")
 
         self.web_view.page().runJavaScript("getWorkspaceStateJSON()", _write)
@@ -754,7 +831,7 @@ class Workflow(CustomDockWidget):
         blockly_state = payload.get("blockly_state", payload)
         state_str = json.dumps(blockly_state)
         self.web_view.page().runJavaScript(f"loadWorkspaceStateJSON({json.dumps(state_str)})")
-        self.main_window.app_data.active_workflow_file = Path(path)
+        self.main_window.set_active_workflow_file(path, reload=False)
         self.statusLabel.setText(f"Opened: {path}")
 
     def clear_workflow(self):
@@ -773,18 +850,12 @@ class Workflow(CustomDockWidget):
         self.output_text_edit.setVisible(visible)
         self.action_show_hide_code.update_icon()
 
-    def handleResizeEvent(self, event):
-        """Forward main window resize to the Blockly page for responsive layout.
-
-        Parameters
-        ----------
-        event : QResizeEvent
-            Qt resize event from the main window.
-        """
-        self.web_view.page().runJavaScript("resizeBlocklyWorkspace()")
-        event.accept()
-
 # --- Syntax Highlighter for Python ---
+def _is_dark_palette():
+    """Whether the application palette is a dark theme (dark text background)."""
+    return QGuiApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+
+
 class PythonHighlighter(QSyntaxHighlighter):
     """Minimal Python syntax highlighter for QPlainTextEdit.
 
@@ -800,7 +871,8 @@ class PythonHighlighter(QSyntaxHighlighter):
 
         # Keywords
         kw_fmt = QTextCharFormat()
-        kw_fmt.setForeground(QColor("#0077aa"))
+        dark = _is_dark_palette()
+        kw_fmt.setForeground(QColor("#4fc1ff" if dark else "#0077aa"))
         kw_fmt.setFontWeight(QFont.Weight.Bold)
 
         keywords = [
@@ -813,13 +885,13 @@ class PythonHighlighter(QSyntaxHighlighter):
 
         # Strings
         str_fmt = QTextCharFormat()
-        str_fmt.setForeground(QColor("#aa5500"))
+        str_fmt.setForeground(QColor("#ce9178" if dark else "#aa5500"))
         self.rules.append((QRegularExpression(r"\"[^\"]*\""), str_fmt))
         self.rules.append((QRegularExpression(r"\'[^\']*\'"), str_fmt))
 
         # Comments
         com_fmt = QTextCharFormat()
-        com_fmt.setForeground(QColor("#888888"))
+        com_fmt.setForeground(QColor("#8a8a8a"))
         self.rules.append((QRegularExpression(r"#.*"), com_fmt))
 
     def highlightBlock(self, text: str):
@@ -876,7 +948,9 @@ class CodeEditor(QPlainTextEdit):
         self._line_number_area = LineNumberArea(self)
 
         # Font & basic look
-        self.setFont(QFont("Consolas", 10))
+        font = QFont("Menlo" if sys.platform == "darwin" else "Consolas", 11)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        self.setFont(font)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
 
         # Signals to keep the gutter in sync
@@ -951,7 +1025,8 @@ class CodeEditor(QPlainTextEdit):
         """
         painter = QPainter(self._line_number_area)
         # Background
-        painter.fillRect(event.rect(), QColor("#f5f5f5"))
+        palette = self.palette()
+        painter.fillRect(event.rect(), palette.color(QPalette.ColorRole.AlternateBase))
 
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
@@ -964,7 +1039,7 @@ class CodeEditor(QPlainTextEdit):
                 number = str(block_number + 1)
                 # Current line emphasis
                 is_current = (block_number == self.textCursor().blockNumber())
-                color = QColor("#444444") if not is_current else QColor("#0077aa")
+                color = palette.color(QPalette.ColorRole.Highlight) if is_current else palette.color(QPalette.ColorRole.PlaceholderText)
                 painter.setPen(color)
 
                 # Right-align numbers
@@ -979,7 +1054,7 @@ class CodeEditor(QPlainTextEdit):
             block_number += 1
 
         # Optional: separator line
-        painter.setPen(QColor("#dddddd"))
+        painter.setPen(palette.color(QPalette.ColorRole.Mid))
         painter.drawLine(self._line_number_area.width() - 1, event.rect().top(),
                          self._line_number_area.width() - 1, event.rect().bottom())
 

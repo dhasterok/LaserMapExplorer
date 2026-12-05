@@ -1,12 +1,12 @@
 from dataclasses import fields
-import sys, os, re, copy, random, darkdetect
+import sys, os, re, copy, random, traceback, darkdetect
 import numpy as np
 import pandas as pd
 pd.options.mode.copy_on_write = True
 import matplotlib
 matplotlib.use('Qt5Agg')
 from PyQt6 import sip
-from PyQt6.QtWidgets import QWidget, QDialog, QVBoxLayout
+from PyQt6.QtWidgets import QWidget, QDialog, QVBoxLayout, QFileDialog
 from PyQt6.QtCore import QObject, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.gridspec as gs
@@ -52,6 +52,37 @@ from src.app.Status import StatusMessageManager
 import os
 import json
 from src.plotting.CanvasWidget import CanvasWidget, CanvasDialog
+
+#: Filename given to compiled workflow code, so its frames can be found in tracebacks.
+WORKFLOW_CODE_FILENAME = '<workflow>'
+
+
+class WorkflowStopped(Exception):
+    """Raised when the user presses "stop" in the plot viewer during a run."""
+
+
+def generated_code_line(exc):
+    """Return the 1-based line of the generated workflow code where `exc` was raised.
+
+    Parameters
+    ----------
+    exc : BaseException
+        Exception raised while executing workflow code.
+
+    Returns
+    -------
+    int or None
+        Line number within the generated code, or None if no frame of it is
+        on the traceback (e.g. a syntax error reports its own line).
+    """
+    if isinstance(exc, SyntaxError) and exc.filename == WORKFLOW_CODE_FILENAME:
+        return exc.lineno
+    line = None
+    for frame, lineno in traceback.walk_tb(exc.__traceback__):
+        if frame.f_code.co_filename == WORKFLOW_CODE_FILENAME:
+            line = lineno
+    return line
+
 
 class LameBlockly(QObject):
     """
@@ -179,6 +210,19 @@ class LameBlockly(QObject):
         # Initialise class from DataAnalysis
         self.clustering = Clustering()
         self.ref_selected = False
+        # The workflow runs without a project: LameIO falls back to staging
+        # samples straight into app_data (see LameIO.stage_samples).
+        self.project_manager = None
+        self.main_window = getattr(parent, 'main_window', None)
+        self._running = False
+        self.app_data.fieldSelectionChanged.connect(
+            lambda fields, norms, use_normalized: self.record(
+                'field_selection', f"Selected {len(fields)} field(s): {', '.join(fields)}",
+                {'fields': fields, 'norms': norms, 'use_normalized': use_normalized},
+            ) if fields else None
+        )
+        # canvas of the most recent plot, used by a following "save plot" block
+        self.canvas = None
 
     def ensure_canvas_popup(self):
         """
@@ -230,12 +274,13 @@ class LameBlockly(QObject):
         None
         """
 
-        if self.app_data.sample_id == self.app_data.sample_list[index]:
-            # if selected sample id is same as previous
-            return
-            
-        self.app_data.sample_id = self.app_data.sample_list[index]
+        sample_id = self.app_data.sample_list[index]
+        changed = sample_id != self.app_data.sample_id
+        self.app_data.sample_id = sample_id
+        # no-op if this sample is already loaded
         self.io.initialize_sample_object(self.outlier_method, self.negative_method)
+        if changed:
+            self.record('sample_change', f"Sample changed to '{sample_id}'", {'sample_id': sample_id})
 
     # -------------------------------------
     # Reset to start
@@ -371,8 +416,8 @@ class LameBlockly(QObject):
         float
             Histogram x-range as (xmax - xmin). Returns 0.0 if unavailable.
         """
-        if (field_type == '') or (field == ''):
-            return
+        if (field_type == '') or (field == '') or self.app_data.sample_id not in self.data:
+            return 0.0
 
         self.style_data.plot_type = 'histogram'
         self.app_data.x_field =field
@@ -383,11 +428,13 @@ class LameBlockly(QObject):
         self.app_data.c_field_type =field_type
         self.app_data.hist_plot_style = hist_type
         self.app_data.hist_num_bins = n_bins
-        plot_histogram(parent=self, data=self.data[self.app_data.sample_id], app_data=self.app_data, style_data=self.style_data)
-        # update bin width
-        range = (self.style_data.xlim[1] - self.style_data.xlim[0]) 
-
-        return  range
+        try:
+            plot_histogram(parent=self, data=self.data[self.app_data.sample_id], app_data=self.app_data, style_data=self.style_data)
+            xlim = self.style_data.xlim
+            return float(xlim[1] - xlim[0])
+        except Exception as e:
+            log(f"histogram_get_range failed for {field_type}/{field}: {e}", prefix="Warning")
+            return 0.0
 
 
     # -------------------------------
@@ -560,35 +607,313 @@ class LameBlockly(QObject):
         return list_names
     
 
-    def execute_code(self,output_text_edit,code=None):
+    def execute_code(self, output_text_edit, code=None):
         """
         Execute Blockly-generated Python code in the current context
 
         Executes `code` (or the contents of `output_text_edit` if `code` is None)
-        using Python's `exec`, with access to `self` and the application state.
+        with access to `self` and the plotting helpers imported in this module.
+        Errors never propagate to the caller (a Qt slot or toolbar action, where
+        they would be lost): they are logged with the failing line of the
+        generated code and shown in the Workflow window's status label.
 
         Parameters
         ----------
-        output_text_edit : QTextEdit
+        output_text_edit : QPlainTextEdit
             Editor containing the generated Python code.
         code : str, optional
             Code string to execute. If None, reads from `output_text_edit`.
 
         Returns
         -------
-        None
-
-        Notes
-        -----
-        This method does not catch exceptions; consider wrapping calls in the
-        caller if you need traceback handling with line-number reporting.
+        bool
+            True if the code ran to completion, False if it failed or was
+            stopped by the user.
         """
         if not code:
-            # Get the code from the output_text_edit and execute it
             code = output_text_edit.toPlainText()
+        if not code.strip():
+            self.set_status("Nothing to run: the workspace has no enabled blocks.")
+            return False
 
         log(f"{code}", prefix="Main")
-        exec(code)
+        self.set_status("Running...")
+        try:
+            namespace = dict(globals())
+            namespace['self'] = self
+            exec(compile(code, WORKFLOW_CODE_FILENAME, 'exec'), namespace)
+        except WorkflowStopped:
+            self.set_status("Workflow stopped.")
+            return False
+        except Exception as e:
+            line_no = generated_code_line(e)
+            source_line = ''
+            if line_no is not None:
+                lines = code.splitlines()
+                if 0 < line_no <= len(lines):
+                    source_line = lines[line_no - 1].strip()
+            where = f" (line {line_no}: {source_line})" if line_no else ''
+            message = f"Workflow failed{where}: {type(e).__name__}: {e}"
+            log(message + "\n" + traceback.format_exc(), prefix="Error")
+            self.set_status(message)
+            return False
+        self.set_status("Workflow finished.")
+        return True
+
+    def run(self, output_text_edit, code=None):
+        """Run workflow code inside a Notes report session.
+
+        Wraps `execute_code` with `MainWindow.report_writer`'s session, and
+        marks the run as active so `record` forwards this context's actions
+        to the main window's `ActionRecorder` (tagged ``source='workflow'``,
+        which keeps them out of workflow capture -- a run must not record
+        itself into the workflow it is running).
+
+        Parameters
+        ----------
+        output_text_edit : QPlainTextEdit
+            Editor containing the generated Python code.
+        code : str, optional
+            Code to run instead of the editor's contents (e.g. one block).
+
+        Returns
+        -------
+        bool
+            Whether the code ran to completion.
+        """
+        report_writer = getattr(self.main_window, 'report_writer', None)
+        if report_writer:
+            report_writer.start_session()
+        self._running = True
+        try:
+            return self.execute_code(output_text_edit, code)
+        finally:
+            self._running = False
+            if report_writer:
+                report_writer.end_session()
+
+    def reset(self):
+        """Return the context to a clean state before a full workflow run.
+
+        Loaded samples are discarded so steps that modify data (pixel size,
+        axis swaps, outlier handling, clustering) start from the files on
+        disk every run instead of compounding; global settings go back to
+        their defaults.
+        """
+        self.data.clear()
+        self.app_data.sample_list = []
+        self.app_data.csv_files = []
+        self.display_figures = True
+        self.record_notes = False
+        self.ref_selected = False
+        self.outlier_method = 'none'
+        self.negative_method = 'ignore negatives'
+        self.plot_info = {}
+        self.canvas = None
+        self.block_id = None
+
+    def record(self, action_type, label, fields=None):
+        """Forward an action taken by workflow code to the main window's recorder.
+
+        Only while a run is in progress (see `run`), so the Notes report sees
+        workflow steps; tagged so workflow capture ignores them.
+
+        Parameters
+        ----------
+        action_type : str
+            ActionRecorder category, e.g. 'sample_change', 'plot'.
+        label : str
+            Human-readable description.
+        fields : dict, optional
+            Event data.
+        """
+        recorder = getattr(self.main_window, 'action_recorder', None)
+        if not self._running or recorder is None:
+            return
+        recorder.record(action_type, label, fields or {}, source='workflow')
+
+    def set_status(self, message):
+        """Show a message in the Workflow window's status label.
+
+        Parameters
+        ----------
+        message : str
+            Text to show; long messages are elided in the label and kept whole
+            in its tooltip.
+        """
+        label = getattr(self, 'statusLabel', None)
+        if label is None or sip.isdeleted(label):
+            return
+        label.setToolTip(message)
+        label.setText(message if len(message) <= 120 else message[:117] + '...')
+
+    # -------------------------------------
+    # Helpers called by generated code
+    # -------------------------------------
+    def require_sample(self):
+        """Return the current sample's data object, raising if none is loaded.
+
+        Returns
+        -------
+        LaserSampleObj
+            Data for `app_data.sample_id`.
+
+        Raises
+        ------
+        RuntimeError
+            If no sample has been loaded/selected yet.
+        """
+        sample_id = self.app_data.sample_id
+        if not sample_id:
+            raise RuntimeError("No sample loaded. Add a 'load files from directory' or 'load sample' block first.")
+        if sample_id not in self.data:
+            self.io.initialize_sample_object(self.outlier_method, self.negative_method)
+        return self.data[sample_id]
+
+    def select_sample(self, sample_id, save_analysis=True):
+        """Make `sample_id` the current sample, loading it if needed.
+
+        Parameters
+        ----------
+        sample_id : str
+            Sample to select; must be one of the loaded samples.
+        save_analysis : bool, optional
+            Passed through to `change_sample`, by default True.
+
+        Raises
+        ------
+        RuntimeError
+            If `sample_id` is not one of the loaded samples.
+        """
+        if sample_id not in self.app_data.sample_list:
+            available = ', '.join(self.app_data.sample_list) or 'none loaded'
+            raise RuntimeError(f"Sample '{sample_id}' is not loaded (available: {available}).")
+        self.change_sample(self.app_data.sample_list.index(sample_id), save_analysis=save_analysis)
+
+    def prepare_style(self):
+        """Reset the current plot type's style to its data-driven defaults.
+
+        Called by plot blocks after they set the plot type and fields and
+        before their styling chain runs, so styling blocks override the
+        defaults rather than being overwritten by them.
+        """
+        data = self.require_sample()
+        self.style_data.set_style_attributes(data, self.app_data)
+
+    def set_style(self, name, value):
+        """Apply one styling-block override to `style_data`, coercing its type.
+
+        `StyleData`'s setters are strict about types (e.g. floats only), and
+        block fields arrive as ints/strings, so values are converted here.
+        For limits (``xlim``, ``ylim``, ``zlim``, ``clim``) a ``None`` bound
+        keeps the current default for that end.
+
+        Parameters
+        ----------
+        name : str
+            `StyleData` attribute name, e.g. ``'xlim'``, ``'font_size'``, ``'cmap'``.
+        value : Any
+            New value. ``None`` or ``''`` means "leave unchanged".
+        """
+        if value is None or value == '':
+            return
+        if name in ('xlim', 'ylim', 'zlim', 'clim'):
+            current = getattr(self.style_data, name) or [None, None]
+            value = [float(v) if v not in (None, '') else (float(c) if c is not None else None)
+                     for v, c in zip(value, current)]
+            if any(v is None for v in value):
+                return
+        elif name in ('font_size', 'marker_size', 'line_width', 'aspect_ratio', 'scale_length', 'marker_alpha'):
+            value = float(value)
+        elif name in ('cbar_reverse', 'show_mass'):
+            value = bool(value)
+        setattr(self.style_data, name, value)
+
+    def render_plot(self, plotter=None):
+        """Create the current plot and present it per the display policy.
+
+        Parameters
+        ----------
+        plotter : callable, optional
+            Plot function with `create_plot`'s signature; defaults to `create_plot`.
+
+        Returns
+        -------
+        MplCanvas
+            The canvas that was produced; also stored as ``self.canvas``
+            for a following "save plot" block.
+
+        Raises
+        ------
+        RuntimeError
+            If the plot could not be created (e.g. missing field or a
+            prerequisite computation that has not run).
+        """
+        data = self.require_sample()
+        plot_type = self.style_data.plot_type
+        field = {'field map': self.app_data.c_field, 'histogram': self.app_data.x_field}.get(plot_type)
+        if field is not None:
+            if not field:
+                raise RuntimeError(f"The '{plot_type}' block has no field selected.")
+            columns = data.processed.columns
+            # a ratio ('a / b') may be a column itself or computed from its numerator's column
+            if field not in columns and field.split(' / ')[0] not in columns:
+                raise RuntimeError(f"Sample '{self.app_data.sample_id}' has no field '{field}'.")
+        plotter = plotter or create_plot
+        canvas, plot_info = plotter(parent=self, data=data, app_data=self.app_data, style_data=self.style_data)
+        # some plot functions return a placeholder canvas named 'error' instead of None
+        if canvas is None or getattr(canvas, 'plot_name', None) == 'error':
+            raise RuntimeError(
+                f"Could not create a '{self.style_data.plot_type}' plot for sample "
+                f"'{self.app_data.sample_id}'. Check the block's field selection; see the Logger for details."
+            )
+        self.plot_info = plot_info or {}
+        self.canvas = canvas
+        plot_type = self.plot_info.get('plot_type', self.style_data.plot_type)
+        self.record('plot', f"Generated {plot_type} plot", {'metadata': {
+            'plot_type': plot_type,
+            'plot_name': self.plot_info.get('plot_name'),
+            'figure': canvas,
+        }})
+        self.set_display_policy(canvas)
+        return canvas
+
+    def export_table(self, fields):
+        """Export the current sample's values for `fields` to a CSV file.
+
+        Asks for the destination file.
+
+        Parameters
+        ----------
+        fields : list of str
+            Field (column) names to export; empty means the selected analytes.
+        """
+        data = self.require_sample()
+        fields = [f for f in (fields or []) if f] or list(self.app_data.selected_fields('Analyte') or [])
+        missing = [f for f in fields if f not in data.processed.columns]
+        if missing:
+            raise RuntimeError(f"Cannot export unknown field(s): {', '.join(missing)}")
+        path, _ = QFileDialog.getSaveFileName(None, "Export table", f"{self.app_data.sample_id}.csv", "CSV (*.csv)")
+        if not path:
+            self.set_status("Export cancelled.")
+            return
+        data.processed[fields].to_csv(path, index=False)
+        self.set_status(f"Exported {len(fields)} field(s) to {path}")
+
+    def get_field_list(self, field_type='Analyte'):
+        """Return the fields of `field_type` for the current sample (used by loops).
+
+        Parameters
+        ----------
+        field_type : str, optional
+            Field type, by default 'Analyte'.
+
+        Returns
+        -------
+        list of str
+        """
+        self.require_sample()
+        return list(self.app_data.get_field_list(field_type))
 
     ### Blockly functions ##
     def store_sample_ids(self):
@@ -607,7 +932,7 @@ class LameBlockly(QObject):
         None
         """
         # Convert the sample_ids list to a format that JavaScript can use (a JSON array)
-        sample_ids_js_array = str(self.app_data.sample_list)
+        sample_ids_js_array = json.dumps(list(self.app_data.sample_list))
         self.blockly.runJavaScript(f"updateSampleDropdown({sample_ids_js_array})")
 
     def update_field_type_list(self, field_type_list):
@@ -648,7 +973,7 @@ class LameBlockly(QObject):
         -------
         None
         """
-        self.blockly.runJavaScript("refreshListsDropdown({type});")
+        self.blockly.runJavaScript(f"refreshListsDropdown({json.dumps(type)});")
 
     def update_styles(self):
         """
@@ -735,7 +1060,7 @@ class LameBlockly(QObject):
 
         Raises
         ------
-        RuntimeError
+        WorkflowStopped
             If the user selects “stop” in the popup controls (abort workflow).
 
         Notes
@@ -752,7 +1077,7 @@ class LameBlockly(QObject):
             self.canvas_dialog.show()
             user_action = self.canvas_widget.show_controls_and_exec(self.canvas_dialog)
             if user_action == 'stop':
-                raise RuntimeError("Workflow stopped by user.")
+                raise WorkflowStopped("Workflow stopped by user.")
             elif user_action == 'skip':
                 # downstream save handlers should respect this flag
                 if isinstance(self.plot_info, dict):

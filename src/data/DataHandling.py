@@ -457,15 +457,15 @@ class SampleObj(QObject):
 
     @dx.setter
     def dx(self, new_dx):
-        if not self._updating:
-            self._updating = True
-
-            if new_dx == self._dx:
-                return
-
+        # _updating guards against re-entry; it must be cleared on every exit
+        # (an early return used to leave it set, silently ignoring every later
+        # change to the pixel size).
+        if self._updating or new_dx == self._dx:
+            return
+        self._updating = True
+        try:
             # Recalculates X for self.raw
             # (does not use self.processed because the x limits will otherwise be incorrect)
-            # X = round(self.raw['Xc']/self._dx)
             X = self.raw['Xc']/self._dx
             self._dx = new_dx
             X_new = new_dx*X
@@ -473,10 +473,10 @@ class SampleObj(QObject):
             # Extract cropped region and update self.processed
             self._x = X_new[self.crop_mask]
             self.processed['Xc'] = self._x
-            
+        finally:
             self._updating = False
 
-            self.pixelDimensionChanged.emit("x", self._dx)
+        self.pixelDimensionChanged.emit("x", self._dx)
         
     @property
     def dy(self):
@@ -485,12 +485,13 @@ class SampleObj(QObject):
 
     @dy.setter
     def dy(self, new_dy):
-        if not self._updating:
-            self._updating = True
-
-            if new_dy == self._dy:
-                return
-
+        # _updating guards against re-entry; it must be cleared on every exit
+        # (an early return used to leave it set, silently ignoring every later
+        # change to the pixel size).
+        if self._updating or new_dy == self._dy:
+            return
+        self._updating = True
+        try:
             # Recalculates Y for self.raw
             # (does not use self.processed because the y limits will otherwise be incorrect)
             Y = self.raw['Yc']/self._dy
@@ -500,10 +501,10 @@ class SampleObj(QObject):
             # Extract cropped region and update self.processed
             self._y = Y_new[self.crop_mask]
             self.processed['Yc'] = self._y
-
+        finally:
             self._updating = False
 
-            self.pixelDimensionChanged.emit("y", self._dy)
+        self.pixelDimensionChanged.emit("y", self._dy)
         
     @property
     def nx(self):

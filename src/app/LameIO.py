@@ -24,6 +24,36 @@ from src.project.ProjectModel import (
 # File I/O related functions
 # -------------------------------------
 
+
+def find_sample_files(paths):
+    """Resolve files and directories to a list of sample files.
+
+    Directories are scanned non-recursively for ``*.lame.csv``; files are
+    taken as given if they are ``.csv``. Mirrors ``ProjectManager.add_samples``.
+
+    Parameters
+    ----------
+    paths : list of (str or Path)
+        Files and/or directories.
+
+    Returns
+    -------
+    list of Path
+        Resolved sample files, sorted by name within each directory.
+    """
+    file_list = []
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            file_list.extend(sorted(
+                f.resolve() for f in p.iterdir()
+                if f.is_file() and f.name.endswith('.lame.csv')
+            ))
+        elif p.is_file() and p.suffix == '.csv':
+            file_list.append(p.resolve())
+    return file_list
+
+
 @auto_log_methods(logger_key='IO')
 class LameIO():
     """Handles most I/O for the main window of LaME
@@ -72,9 +102,81 @@ class LameIO():
         list of str
             Sample IDs actually added; ``[]`` if cancelled or none found.
         """
+        project_manager = getattr(self.ui, 'project_manager', None)
+        if project_manager is None:
+            # Project-less context (the Workflow's LameBlockly): stage the
+            # samples straight into app_data instead of a project.
+            if path is None:
+                path = QFileDialog.getExistingDirectory(None, "Open Directory")
+                if not path:
+                    return []
+            return self.stage_samples([Path(path)])
         if path is None:
-            return self.ui.project_manager.add_sample_directory_dialog()
-        return self.ui.project_manager.add_samples([Path(path)])
+            return project_manager.add_sample_directory_dialog()
+        return project_manager.add_samples([Path(path)])
+
+    def open_sample(self, path=None):
+        """Add a single ``*.lame.csv`` sample file.
+
+        Used by the workflow's "Load Sample" block. With no argument it opens
+        a file picker.
+
+        Parameters
+        ----------
+        path : str or Path, optional
+            Sample file. If None, opens a file picker.
+
+        Returns
+        -------
+        list of str
+            Sample IDs actually added; ``[]`` if cancelled or none found.
+        """
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(None, "Open Sample", "", "LaME sample (*.lame.csv *.csv)")
+            if not path:
+                return []
+        project_manager = getattr(self.ui, 'project_manager', None)
+        if project_manager is None:
+            return self.stage_samples([Path(path)])
+        return project_manager.add_samples([Path(path)])
+
+    def stage_samples(self, paths):
+        """Make samples available without a project (no ``project_manager``).
+
+        Sets ``app_data.selected_directory``/``csv_files``/``sample_list`` so
+        `initialize_sample_object` can resolve each sample's file through its
+        project-less fallback. Replaces any previously staged samples, which
+        is what a workflow's "Load directory" block means.
+
+        Parameters
+        ----------
+        paths : list of (str or Path)
+            Files and/or directories (see `find_sample_files`).
+
+        Returns
+        -------
+        list of str
+            The staged sample IDs; ``[]`` if no sample files were found.
+        """
+        file_list = find_sample_files(paths)
+        if not file_list:
+            self.status_manager.show_message("No valid *.lame.csv files found.")
+            return []
+        app_data = self.ui.app_data
+        # csv_files is resolved relative to selected_directory; keep absolute
+        # paths so samples from several directories still resolve.
+        app_data.selected_directory = file_list[0].parent
+        app_data.csv_files = [str(f) for f in file_list]
+        sample_ids = [f.name[:-len('.lame.csv')] if f.name.endswith('.lame.csv') else f.stem for f in file_list]
+        app_data.sample_list = sample_ids
+        # a fresh load starts at the first sample, even if the list is unchanged,
+        # and has it loaded (AppData's field lookups need the current sample's data)
+        app_data.sample_id = sample_ids[0]
+        self.initialize_sample_object(
+            getattr(self.ui, 'outlier_method', 'none'),
+            getattr(self.ui, 'negative_method', 'ignore negatives'),
+        )
+        return sample_ids
 
     def import_spots(self):
         """Import a data file with spot data."""
@@ -145,7 +247,8 @@ class LameIO():
             # a time. Falls back to the old directory/csv_files[index]
             # lookup when there's no project entry (e.g. samples staged
             # without going through ProjectManager).
-            project = self.ui.project_manager.current_project
+            project_manager = getattr(self.ui, 'project_manager', None)
+            project = project_manager.current_project if project_manager is not None else None
             entry = project.samples.get(self.ui.app_data.sample_id) if project else None
             if entry is not None:
                 file_path = entry.sample_path

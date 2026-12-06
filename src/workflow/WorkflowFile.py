@@ -82,8 +82,32 @@ def save_workflow_file(path, payload):
         json.dump(payload, f, indent=2, default=str)
 
 
-def append_block(payload, block_type, fields):
-    """Append a top-level block to a workflow payload's Blockly state, in place.
+def _chain_end(block):
+    """Return the last block of the statement chain starting at `block`."""
+    while block.get('next', {}).get('block'):
+        block = block['next']['block']
+    return block
+
+
+def _current_sample(block):
+    """Sample selected by the last ``select_samples`` block of a chain, or None."""
+    sample = None
+    while block:
+        if block.get('type') == 'select_samples':
+            sample = block.get('fields', {}).get('SAMPLE_IDS')
+        block = block.get('next', {}).get('block')
+    return sample
+
+
+def append_block(payload, block_type, fields, data_dir=None):
+    """Append a block to the end of a workflow's main block chain, in place.
+
+    The new block is connected (``next``) under the last block of the stack
+    that starts with a load block, so captured actions form one runnable
+    sequence rather than loose stacks. If there is no such stack and
+    `data_dir` is given, a ``load_directory`` stack for it is created first,
+    so the captured workflow loads its own data. A block identical to the current last
+    block (same type and fields) is not appended again.
 
     Parameters
     ----------
@@ -93,6 +117,9 @@ def append_block(payload, block_type, fields):
         Blockly block type name (e.g. 'select_samples').
     fields : dict
         Field name/value pairs for the new block.
+    data_dir : str or Path, optional
+        Directory holding the captured sample's data, used to start an empty
+        workflow with a ``load_directory`` block.
 
     Returns
     -------
@@ -100,13 +127,27 @@ def append_block(payload, block_type, fields):
         The same `payload`, for chaining.
     """
     blocks = payload['blockly_state']['blocks']['blocks']
-    blocks.append({
-        'type': block_type,
-        'id': uuid.uuid4().hex,
-        'x': 20,
-        'y': 20 + 60 * len(blocks),
-        'fields': dict(fields),
-    })
+    new_block = {'type': block_type, 'id': uuid.uuid4().hex, 'fields': dict(fields)}
+
+    # Captured actions go on the stack that loads data; create one if needed
+    root = next((b for b in blocks if b.get('type') in ('load_directory', 'load_sample')), None)
+    if root is None and data_dir is not None:
+        root = {'type': 'load_directory', 'id': uuid.uuid4().hex, 'x': 20,
+                'y': 20 + 200 * len(blocks), 'fields': {'DIR': str(data_dir)}}
+        blocks.append(root)
+    if root is None and blocks:
+        root = blocks[0]
+    if root is None:
+        new_block.update({'x': 20, 'y': 20})
+        blocks.append(new_block)
+        return payload
+
+    last = _chain_end(root)
+    if last.get('type') == block_type and last.get('fields') == new_block['fields']:
+        return payload
+    if block_type == 'select_samples' and _current_sample(root) == fields.get('SAMPLE_IDS'):
+        return payload  # that sample is already the selected one at this point
+    last['next'] = {'block': new_block}
     return payload
 
 

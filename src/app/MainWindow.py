@@ -857,15 +857,20 @@ class MainWindow(QMainWindow):
         self.set_active_workflow_file(path)
         return self.app_data.active_workflow_file
 
-    def set_active_workflow_file(self, path):
-        """Set the project's active workflow file and sync the Workflow dock if open.
+    def set_active_workflow_file(self, path, reload=True):
+        """Set the project's active workflow file and sync the Workflow window if open.
 
         Parameters
         ----------
         path : str or Path
+            Workflow file to make active.
+        reload : bool, optional
+            Load the file into the open Workflow window's workspace. False
+            when the window's workspace is already what the file holds (it
+            just saved or opened it). By default True.
         """
         self.app_data.active_workflow_file = Path(path)
-        if hasattr(self, 'workflow'):
+        if reload and hasattr(self, 'workflow'):
             self.workflow.reload_active_file()
         self.project_manager.mark_dirty('workflow linked')
         self._refresh_workflow_indicator()
@@ -962,21 +967,31 @@ class MainWindow(QMainWindow):
         self.statusbar.showMessage(f"Snapshot added to workflow: {plot_type}", 4000)
 
     def _record_to_active_workflow(self, event):
-        """Append a recorded action to the active workflow file, if applicable.
+        """Append a recorded action to the active workflow, if applicable.
 
         Connected unconditionally to `action_recorder.actionRecorded` (see
         `connect_action_recorder_sources`) - this is what lets capture work
-        without the Workflow dock ever being open. Only appends when capture is
-        enabled or the event was force-pushed (e.g. an "Add to Workflow"
-        action), and only for action types with a matching Blockly block
-        (`event['block_state']` is not None; see `ActionRecorder.build_block_state`).
+        without the Workflow window ever being open. Only appends when capture
+        is enabled or the event was force-pushed (e.g. an "Add to Workflow"
+        action), only for action types with a matching Blockly block
+        (`event['block_state']` is not None; see `ActionRecorder.build_block_state`),
+        and never for actions taken by a running workflow (``source='workflow'``).
+
+        Captured blocks are chained into one runnable sequence (see
+        `WorkflowFile.append_block`): an empty workflow starts with a
+        ``load_directory`` block for the sample's data and a ``select_samples``
+        block for the sample the first action applies to.
+
+        If the Workflow window is open, the block is added to its live
+        workspace, which is then written to the file - so unsaved edits in
+        the window are kept rather than replaced by the file's content.
 
         Parameters
         ----------
         event : dict
             Event dict produced by `ActionRecorder.record`.
         """
-        if event['block_state'] is None:
+        if event['block_state'] is None or event.get('source') == 'workflow':
             return
         if not (self.action_recorder.capture_enabled or event.get('force')):
             return
@@ -985,13 +1000,50 @@ class MainWindow(QMainWindow):
         if path is None:
             return
 
-        payload = WorkflowFile.load_workflow_file(path)
-        WorkflowFile.append_block(payload, event['block_state']['type'], event['block_state']['fields'])
-        WorkflowFile.save_workflow_file(path, payload)
+        sample_id = (event['fields'].get('sample_id')
+                     or (event['fields'].get('metadata') or {}).get('sample_id')
+                     or self.app_data.sample_id)
+        if event['block_state']['type'] == 'plot_map':
+            field = event['block_state']['fields'].get('field')
+            data = self.data.get(sample_id)
+            if data is None or field not in data.processed.columns:
+                return  # not a plot this sample can reproduce
+        data_dir = self._sample_data_dir(sample_id)
+        blocks = [event['block_state']]
+        if event['block_state']['type'] != 'select_samples' and sample_id:
+            # make sure the captured action applies to the right sample
+            blocks.insert(0, {'type': 'select_samples', 'fields': {'SAMPLE_IDS': sample_id}})
 
-        if hasattr(self, 'workflow'):
-            self.workflow.reload_active_file()
+        if hasattr(self, 'workflow') and self.workflow.is_ready():
+            for block in blocks:
+                self.workflow.append_captured_block(block, data_dir)
+            self.workflow.write_active_file()
+        else:
+            payload = WorkflowFile.load_workflow_file(path)
+            for block in blocks:
+                WorkflowFile.append_block(payload, block['type'], block['fields'], data_dir=data_dir)
+            WorkflowFile.save_workflow_file(path, payload)
+
         self.statusbar.showMessage(f"Added to workflow: {event['label']}", 4000)
+
+    def _sample_data_dir(self, sample_id):
+        """Directory holding `sample_id`'s data file, or None if unknown.
+
+        Parameters
+        ----------
+        sample_id : str
+            Sample to look up in the current project.
+
+        Returns
+        -------
+        Path or None
+        """
+        project = self.project_manager.current_project
+        entry = project.samples.get(sample_id) if (project and sample_id) else None
+        if entry is not None and entry.sample_path is not None:
+            return Path(entry.sample_path).parent
+        directory = getattr(self.app_data, 'selected_directory', None)
+        return Path(directory) if directory else None
 
     def connect_action_recorder_sources(self):
         """Wire the sources that feed `self.action_recorder`.

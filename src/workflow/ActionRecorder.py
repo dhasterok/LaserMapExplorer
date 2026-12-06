@@ -28,11 +28,15 @@ from PyQt6.QtCore import QObject, pyqtSignal
 def build_block_state(action_type, fields):
     """Build a Blockly block-state dict for the given action type, if supported.
 
-    Only action types with a simple, statically-fielded Blockly block are
-    handled here. Compound blocks that populate themselves asynchronously
-    from the running app (e.g. ``plot_clustering``, ``dimensional_reduction``)
-    and actions with no corresponding block yet (filters, ad-hoc analyte
-    selection) return None - callers should treat those as report-only.
+    Supported:
+
+    - ``sample_change`` -> ``select_samples`` (the sample ID);
+    - ``plot`` of a field map -> ``plot_map`` (field type and field).
+
+    Compound blocks that populate themselves from the running app (e.g.
+    ``plot_clustering``, ``dimensional_reduction``) and actions with no
+    matching block (filters, ad-hoc analyte selection, other plot types)
+    return None - callers treat those as report-only.
 
     Parameters
     ----------
@@ -44,13 +48,21 @@ def build_block_state(action_type, fields):
     Returns
     -------
     dict or None
-        A Blockly block-state object (``{"type": ..., "fields": {...}}``)
-        suitable for ``Blockly.serialization.blocks.append`` via the
-        `addBlockToWorkspace` JS function, or None if this action type isn't
-        (yet) representable as a block.
+        A Blockly block-state object (``{"type": ..., "fields": {...}}``),
+        or None if this action isn't (yet) representable as a block.
     """
     if action_type == 'sample_change':
-        return {'type': 'select_samples', 'fields': {'SAMPLE_IDS': fields.get('sample_id', '')}}
+        sample_id = fields.get('sample_id')
+        if not sample_id:
+            return None
+        return {'type': 'select_samples', 'fields': {'SAMPLE_IDS': sample_id}}
+    if action_type == 'plot':
+        metadata = fields.get('metadata') or {}
+        if metadata.get('plot_type') == 'field map' and metadata.get('field') and metadata.get('field_type'):
+            return {'type': 'plot_map', 'fields': {
+                'fieldType': metadata['field_type'],
+                'field': metadata['field'],
+            }}
     return None
 
 
@@ -69,7 +81,7 @@ class ActionRecorder(QObject):
         super().__init__(parent)
         self.capture_enabled = False
 
-    def record(self, action_type, label, fields=None, force=False):
+    def record(self, action_type, label, fields=None, force=False, source='ui'):
         """Record a structured action event and notify subscribers.
 
         Parameters
@@ -86,6 +98,10 @@ class ActionRecorder(QObject):
             a block even if auto-capture is off (the "Add to Workflow" path),
             provided a block mapping exists for `action_type` (see
             `build_block_state`). By default False.
+        source : {'ui', 'workflow'}, optional
+            Where the action came from. Actions taken by a running workflow
+            (``'workflow'``) still reach the Notes report but are never
+            captured back into the workflow file. By default 'ui'.
 
         Returns
         -------
@@ -100,6 +116,7 @@ class ActionRecorder(QObject):
             'fields': fields,
             'block_state': build_block_state(action_type, fields),
             'force': force,
+            'source': source,
         }
         self.actionRecorded.emit(event)
         return event

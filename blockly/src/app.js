@@ -18,6 +18,10 @@ Blockly.setLocale(En);  // Set the locale to English
  */
 const workspace = Blockly.inject('blocklyDiv', {
     toolbox: document.getElementById('toolbox'),
+    // Icons and sounds are bundled into dist/media by webpack.config.js; without
+    // this Blockly fetches them from blockly-demo.appspot.com (internet access,
+    // broken zoom/trash icons offline).
+    media: './dist/media/',
     grid: {
         spacing: 20,
         length: 3,
@@ -88,17 +92,13 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
      * @param {*} startBlock 
      * @returns {*} code
      */
-    function executeBlocks(startBlock) {
-        let block = startBlock;
-        let code = '';
-        //while (block) {
-            // Ensure the Python generator is initialized for this workspace
-            pythonGenerator.init(workspace);
-            // Generate code for the block
-            code = pythonGenerator.blockToCode(block) ;
-            //block = block.getNextBlock();  // Move to the next block
-        //}
-        return code;
+    function executeBlocks(block) {
+        // Only the double-clicked block (with what is nested inside it), not
+        // the blocks below it: double-clicking "load" to fill the dropdowns
+        // must not also run a plot whose fields are not chosen yet.
+        pythonGenerator.init(workspace);
+        const code = pythonGenerator.blockToCode(block, true);
+        return Array.isArray(code) ? code[0] : code;
     }
     /** 
      * Add a double-click listener for executing blocks
@@ -114,7 +114,7 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
                     if (event.blockId === workspace.doubleClickBlock_) {
                         var block = workspace.getBlockById(workspace.doubleClickBlock_);
                         if (block) {
-                            // Execute the block and connected blocks
+                            // Execute just this block (see executeBlocks)
                             let code;
                             try {
                                 code = executeBlocks(block);

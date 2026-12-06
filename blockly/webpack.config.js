@@ -1,4 +1,18 @@
 const path = require('path');
+const fs = require('fs');
+
+/** Copy Blockly's icons and sounds next to the bundle (see `media` in src/app.js). */
+class CopyBlocklyMedia {
+  apply(compiler) {
+    compiler.hooks.afterEmit.tap('CopyBlocklyMedia', () => {
+      fs.cpSync(
+        path.resolve(__dirname, 'node_modules/blockly/media'),
+        path.resolve(__dirname, 'dist/media'),
+        { recursive: true },
+      );
+    });
+  }
+}
 
 module.exports = {
   entry: './src/app.js',
@@ -38,5 +52,6 @@ module.exports = {
       },
     ],
   },
+  plugins: [new CopyBlocklyMedia()],
   mode: 'development',
 };

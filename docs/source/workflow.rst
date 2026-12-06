@@ -54,8 +54,13 @@ Running Workflows
   own data from the load block (it does not use or change the samples open in the main
   window), and global settings go back to their defaults. Steps that modify data, such
   as pixel dimensions or axis swaps, therefore apply once per run rather than compounding.
-- **Double-click** a block to run just that block (and the blocks below it) against the
-  workflow's current state, which is handy for trying a step without rerunning everything.
+- **Double-click** a block to run just that block (including anything nested inside it,
+  but not the blocks below it) against the workflow's current state. Double-clicking the
+  load block is the quickest way to fill the sample and field dropdowns before choosing
+  values in the blocks that follow.
+- A **save plot** block inside a loop adds the loop's sample and/or field to the file
+  name (e.g. ``map_RM03_Fe57.png``) so each iteration keeps its own file.
+- With **Record notes** on, figures are saved under the workflow's data folder.
 - If a step fails, the run stops and the status label shows the error and the line of
   generated code where it happened; the full traceback goes to the Logger.
 - **Display figures** (Global Settings) shows each plot in a viewer with continue, skip

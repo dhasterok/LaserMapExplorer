@@ -240,3 +240,81 @@ def test_saved_workspace_keeps_its_values_and_generates_code(workflow, qtbot):
     wf.run_workflow()
     assert wf.statusLabel.toolTip() == 'Workflow finished.'
     assert wf.bridge.lame_blockly.plot_info['field'] == 'Fe57'
+
+
+def test_outlier_bounds_are_applied_to_the_data(workflow):
+    """Regression: the outlier block called a method LaserSampleObj doesn't
+    have, and nothing re-prepared the data, so bounds never took effect."""
+    _window, wf, lb, data_dir = workflow
+    ok, status = _run(wf, f"self.io.open_directory({str(data_dir)!r})\nself.require_sample()\n")
+    assert ok, status
+    raw_max = float(lb.data['RM01'].raw['Fe57'].max())
+
+    ok, status = _run(wf, (
+        f"self.io.open_directory({str(data_dir)!r})\n"
+        "self.update_bounds(ub=50.0, lb=0.05)\n"
+        "self.outlier_method = 'quantile criteria'\n"
+        "self.require_sample().outlier_method = 'quantile criteria'\n"
+    ))
+
+    assert ok, status
+    data = lb.data['RM01']
+    assert data.processed.get_attribute('Fe57', 'upper_bound') == 50.0
+    assert data.raw.get_attribute('Fe57', 'lower_bound') == 0.05
+    # clipped at the 50th percentile: well under the raw maximum
+    assert float(data.processed['Fe57'].max()) < 0.75 * raw_max
+
+
+def test_save_basename_is_unique_and_file_safe():
+    from src.workflow.BlocklyModules import LameBlockly
+    assert LameBlockly.save_basename('map', 'RM03', 'Fe57') == 'map_RM03_Fe57'
+    assert LameBlockly.save_basename('map', 'RM03', 'Sr88 / Ca43') == 'map_RM03_Sr88-Ca43'
+    assert LameBlockly.save_basename('', 'RM03') == 'RM03'
+
+
+def test_record_notes_figures_go_to_the_workflow_data_folder(workflow):
+    """Regression: report figures were saved under the main window's data
+    folder, which is unset during a workflow run, so they landed in the cwd."""
+    window, wf, lb, data_dir = workflow
+    _run(wf, f"self.io.open_directory({str(data_dir)!r})\n")
+    writer = window.report_writer
+
+    lb._running = True
+    try:
+        assert writer._figure_directory() == str(data_dir)
+    finally:
+        lb._running = False
+    assert writer._figure_directory() != '.'
+
+
+def test_save_plot_in_a_sample_loop_keeps_one_file_per_sample(workflow, qtbot, tmp_path):
+    """Drives the page: a save block inside "loop over samples" must not
+    overwrite the same file on every iteration."""
+    _window, wf, lb, data_dir = workflow
+    page = wf.web_view.page()
+
+    def js(code):
+        box = {}
+        page.runJavaScript(code, lambda v: box.setdefault('v', v))
+        qtbot.waitUntil(lambda: 'v' in box, timeout=10000)
+        return box['v']
+
+    qtbot.waitUntil(lambda: wf.is_ready(), timeout=30000)
+    qtbot.waitUntil(lambda: js("typeof window.blocklyBridge === 'object'") is True, timeout=30000)
+    out = tmp_path / 'out'
+    save = {'type': 'save_plot', 'fields': {'DIRECTORY': str(out), 'BASENAME': 'map', 'SAVE_FIGURE': True,
+                                            'FIG_TYPE': 'png', 'SAVE_DATA': False, 'DATA_TYPE': 'csv'}}
+    plot = {'type': 'plot_map', 'fields': {'fieldType': 'Analyte', 'field': 'Fe57'}, 'next': {'block': save}}
+    state = {'blocks': {'languageVersion': 0, 'blocks': [{
+        'type': 'load_directory', 'x': 20, 'y': 20, 'fields': {'DIR': str(data_dir)},
+        'next': {'block': {'type': 'display_figure', 'fields': {'SHOW': False},
+                 'next': {'block': {'type': 'loop_over_samples', 'inputs': {'DO': {'block': plot}}}}}},
+    }]}}
+    js(f"loadWorkspaceStateJSON({json.dumps(json.dumps(state))})")
+    qtbot.waitUntil(lambda: 'save_basename' in wf.output_text_edit.toPlainText(), timeout=10000)
+    qtbot.wait(500)
+
+    wf.run_workflow()
+
+    assert wf.statusLabel.toolTip() == 'Workflow finished.'
+    assert sorted(p.name for p in (out / 'figures').iterdir()) == ['map_RM01.png', 'map_RM02.png']

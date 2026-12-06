@@ -42,6 +42,14 @@ function inFieldLoop(block) {
     return false;
 }
 
+/** Whether `block` sits (at any depth) inside a loop_over_samples block. */
+function inSampleLoop(block) {
+    for (let p = block.getSurroundParent(); p; p = p.getSurroundParent()) {
+        if (p.type === 'loop_over_samples') return true;
+    }
+    return false;
+}
+
 /** Python expressions for a single-field plot's field type and field. */
 function plotField(block, generator, typeName = 'fieldType', fieldName = 'field') {
     if (inFieldLoop(block)) return {type: '_loop_field_type', field: '_loop_field'};
@@ -139,6 +147,14 @@ pythonGenerator.forBlock['save_plot'] = function (block, generator) {
     const figType    = block.getFieldValue('FIG_TYPE')   || 'png';
     const saveData   = block.getFieldValue('SAVE_DATA') === 'TRUE' ? 'True' : 'False';
     const dataType   = block.getFieldValue('DATA_TYPE')  || 'csv';
+    // Inside loops every iteration would write the same file: add the loop's
+    // sample and/or field to the name so each one is kept.
+    const nameParts = [q(generator, basename)];
+    if (inSampleLoop(block)) nameParts.push('self.app_data.sample_id');
+    if (inFieldLoop(block)) nameParts.push('_loop_field');
+    const nameExpr = nameParts.length > 1
+        ? `self.save_basename(${nameParts.join(', ')})`
+        : q(generator, basename);
     return (
         'if self.canvas is None:\n' +
         '    raise RuntimeError("Nothing to save: put the save block after a plot block.")\n' +
@@ -148,7 +164,7 @@ pythonGenerator.forBlock['save_plot'] = function (block, generator) {
         `        save_figure_flag=${saveFigure},\n` +
         `        save_data_flag=${saveData},\n` +
         '        parent=None,\n' +
-        `        settings={'directory': ${q(generator, directory)}, 'basename': ${q(generator, basename)}, ` +
+        `        settings={'directory': ${q(generator, directory)}, 'basename': ${nameExpr}, ` +
         `'fig_type': ${q(generator, figType)}, 'data_type': ${q(generator, dataType)}},\n` +
         '    )\n'
     );

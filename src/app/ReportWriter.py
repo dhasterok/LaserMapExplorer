@@ -31,6 +31,7 @@ Reuses the same note-writing primitives as the manual "Formatted Info" menu
 (via `LameIO.add_figure_to_notes`) `insert_image`.
 """
 from datetime import datetime
+from pathlib import Path
 
 
 class ReportWriter:
@@ -171,12 +172,36 @@ class ReportWriter:
 
         basename = f"step{self._step:03d}_{label}".replace(' ', '_')
         settings = {
-            'directory': str(getattr(self.main_window.app_data, 'selected_directory', '.') or '.'),
+            'directory': self._figure_directory(),
             'basename': basename,
             'fig_type': 'png',
             'add_to_notes': True,
         }
         self.main_window.io.save_plot(canvas, save_figure_flag=True, save_data_flag=False, settings=settings)
+
+    def _figure_directory(self):
+        """Folder that report figures are saved under.
+
+        During a workflow run the plots come from the workflow's own context,
+        which loads its own data, so its data folder is used; the main
+        window's may be unset (nothing open there), and falling back to '.'
+        wrote figures into whatever directory LaME was started from.
+
+        Returns
+        -------
+        str
+            The data folder of whichever context produced the plot.
+        """
+        workflow = getattr(self.main_window, 'workflow', None)
+        lame_blockly = getattr(getattr(workflow, 'bridge', None), 'lame_blockly', None)
+        if lame_blockly is not None and getattr(lame_blockly, '_running', False):
+            directory = getattr(lame_blockly.app_data, 'selected_directory', None)
+        else:
+            directory = getattr(self.main_window.app_data, 'selected_directory', None)
+        # an unset directory is '' or Path('.') (AppData's default)
+        if not directory or str(directory) == '.':
+            return str(Path.home())
+        return str(directory)
 
     def _write_clustering(self, fields):
         text = f":clustering method: {fields.get('method')}\n:clusters: {fields.get('n_clusters')}\n\n"

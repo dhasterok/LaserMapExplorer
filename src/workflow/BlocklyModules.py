@@ -518,19 +518,20 @@ class LameBlockly(QObject):
         -------
         None
         """
-        sample_id = self.app_data.sample_id
-        # Apply to all analytes in sample
-        columns = self.data[self.app_data.sample_id].processed.columns
-
-        # update column attributes
-        if (lb and ub):
-            self.data[sample_id].set_attribute(columns, 'upper_bound', ub)
-            self.data[sample_id].set_attribute(columns, 'lower_bound', lb)
-        else:
-            self.data[sample_id].set_attribute(columns, 'diff_upper_bound', d_ub)
-            self.data[sample_id].set_attribute(columns, 'diff_lower_bound', d_lb)
-
-        # update data with new auto-scale/negative handling
+        data = self.require_sample()
+        bounds = {'lower_bound': lb, 'upper_bound': ub,
+                  'diff_lower_bound': d_lb, 'diff_upper_bound': d_ub}
+        bounds = {name: float(value) for name, value in bounds.items() if value is not None}
+        if not bounds:
+            return
+        # prep_data rebuilds `processed` from `raw`, so the bounds go on both:
+        # on raw to survive the rebuild, on processed for anything read before it.
+        for df in (data.raw, data.processed):
+            columns = (df.match_attributes({'data_type': 'Analyte'})
+                       + df.match_attributes({'data_type': 'Ratio'}))
+            for name, value in bounds.items():
+                df.set_attribute(columns, name, value)
+        data.prep_data()
 
     def update_axis_limits(self,style_dict, field =None):
         """
@@ -914,6 +915,33 @@ class LameBlockly(QObject):
         """
         self.require_sample()
         return list(self.app_data.get_field_list(field_type))
+
+    @staticmethod
+    def save_basename(*parts):
+        """Join name parts into a file basename that is safe on disk.
+
+        Used by "save plot" blocks inside loops, which add the loop's sample
+        and/or field to the name so iterations don't overwrite each other.
+
+        Parameters
+        ----------
+        *parts : str
+            Name parts, e.g. ``('map', 'RM03', 'Sr88 / Ca43')``; empty parts are dropped.
+
+        Returns
+        -------
+        str
+            Parts joined with ``_``, path separators and spaces replaced, e.g.
+            ``'map_RM03_Sr88-Ca43'``.
+        """
+        cleaned = []
+        for part in parts:
+            text = str(part or '').strip()
+            if not text:
+                continue
+            text = re.sub(r'\s*[/\\]\s*', '-', text)
+            cleaned.append(re.sub(r'\s+', '_', text))
+        return '_'.join(cleaned)
 
     ### Blockly functions ##
     def store_sample_ids(self):

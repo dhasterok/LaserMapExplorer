@@ -511,6 +511,11 @@ class CanvasWidget(QWidget):
 
                     # If it's a matplotlib canvas, clean it up properly
                     if hasattr(widget, 'figure'):
+                        # Cancel any draw_idle already queued: it fires after the
+                        # figure is detached below and matplotlib prints an
+                        # AttributeError traceback ('NoneType' has no 'callbacks').
+                        if hasattr(widget, '_draw_pending'):
+                            widget._draw_pending = False
                         if hasattr(widget.figure, 'clear'):
                             widget.figure.clear()
                         if hasattr(widget.figure, 'canvas'):
